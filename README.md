@@ -29,7 +29,7 @@ This location is recommended because CodeSpringLab project configs, notebooks, a
 
 ## Recommended Results Viewer
 
-CodeSpringApp is the recommended way to create projects, run RNA-seq pipeline steps, track SLURM jobs, inspect logs, and visualize results. It is not required to run CodeSpringLab notebooks directly, but it is the best way to review outputs and avoid manually typing repeated notebook prompts.
+[CodeSpringApp](https://github.com/jamesrouse1/CodeSpringApp) is the recommended way to create projects, run RNA-seq pipeline steps, track SLURM jobs, inspect logs, and visualize results. It is not required to run CodeSpringLab notebooks directly, but it is the best way to review outputs and avoid manually typing repeated notebook prompts.
 
 Install CodeSpringApp in your home directory as well:
 
