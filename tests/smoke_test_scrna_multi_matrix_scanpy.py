@@ -7,6 +7,9 @@ import subprocess
 import sys
 import tempfile
 
+import gzip
+import h5py
+import anndata as ad
 import numpy as np
 import pandas as pd
 from scipy import sparse
@@ -27,9 +30,25 @@ def write_10x(sample_id: str, batch_shift: int) -> Path:
     counts[0:20, 0:60] += rng.poisson(2, size=(20, 60))
     counts[20:40, 60:120] += rng.poisson(2, size=(20, 60))
     counts[40:70, :] += batch_shift
-    mmwrite(path / "matrix.mtx", sparse.coo_matrix(counts))
+    counts = np.vstack([counts, np.full(120, 40)])
+    with gzip.open(path / "matrix.mtx.gz", "wb") as stream:
+        mmwrite(stream, sparse.coo_matrix(counts))
     genes = [f"Gene{i}" for i in range(296)] + ["MT-Co1", "MT-Co2", "Rpl1", "Rps1"]
-    pd.DataFrame({0: [f"ENSG{i}" for i in range(300)], 1: genes, 2: "Gene Expression"}).to_csv(path / "features.tsv", sep="\t", header=False, index=False)
+    types = ["Gene Expression"] * 300 + ["Antibody Capture"]
+    genes.append("Antibody1")
+    barcodes = [f"BC{i}-1" for i in range(120)]
+    if batch_shift:
+        h5_path = path / "filtered_feature_bc_matrix.h5"
+        csc = sparse.csc_matrix(counts, dtype=np.int32)
+        with h5py.File(h5_path, "w") as handle:
+            group = handle.create_group("matrix")
+            for name in ("data", "indices", "indptr", "shape"):
+                group[name] = getattr(csc, name)
+            group["barcodes"] = np.asarray(barcodes, dtype="S")
+            for name, values in {"name": genes, "id": genes, "feature_type": types, "genome": ["GRCh38"] * len(genes)}.items():
+                group["features/" + name] = np.asarray(values, dtype="S")
+        return h5_path
+    pd.DataFrame({0: [f"ENSG{i}" for i in range(len(genes))], 1: genes, 2: types}).to_csv(path / "features.tsv", sep="\t", header=False, index=False)
     pd.Series([f"BC{i}-1" for i in range(120)]).to_csv(path / "barcodes.tsv", sep="\t", header=False, index=False)
     return path
 
@@ -69,6 +88,30 @@ try:
     assert {"sample_id", "condition", "technical_batch"}.issubset(pre.columns)
     doublets = pd.read_csv(out / "tables/doublet_summary_by_capture.tsv", sep="\t")
     assert len(doublets) == 1 and doublets.loc[0, "capture_id"] == "capture_1"
-    print("MULTI_MATRIX_SCANPY_HARMONY_OK")
+    saved = ad.read_h5ad(out / "objects/processed_scanpy.h5ad")
+    assert "Antibody1" not in saved.raw.var_names
+    # The source contains normalized .raw, genuine counts in X, and prior
+    # clusters. Inspection should also produce a usable continuation object.
+    source = ad.AnnData(X=sparse.csr_matrix(np.full((20, 15), 2), dtype=np.float32))
+    source.obs["leiden"] = pd.Categorical(["a", "b"] * 10)
+    source.obs["condition"] = ["control", "treated"] * 10
+    source.obs["sample_id"] = ["donor_1", "donor_2"] * 10
+    source.obsm["X_umap"] = np.random.default_rng(12).normal(size=(20, 2))
+    normalized = source.copy()
+    normalized.X.data[:] = np.log1p(2.0)
+    source.raw = normalized
+    h5ad = work / "processed.h5ad"
+    source.write_h5ad(h5ad)
+    pd.DataFrame([{"sample_id": "pooled", "input_path": h5ad, "condition": ""}]).to_csv(manifest_path, sep="\t", index=False)
+    inspect = work / "inspect"
+    subprocess.run([sys.executable, str(pipeline), str(manifest_path), str(inspect), str(params_path), "inspect"], check=True)
+    detected = pd.read_csv(inspect / "tables/input_processing_detected.tsv", sep="\t")
+    assert detected.loc[0, "raw_count_source"] == "X"
+    resumed = ad.read_h5ad(inspect / "objects/processed_scanpy.h5ad")
+    assert np.all(resumed.layers["counts"].data == 2)
+    assert np.allclose(resumed.raw.X.data, np.log1p(1e4 / 15))
+    assert set(resumed.obs.condition) == {"control", "treated"}
+    assert set(resumed.obs.input_sample_id) == {"donor_1", "donor_2"}
+    print("MULTI_MATRIX_SCANPY_HARMONY_AND_H5AD_OK")
 finally:
     shutil.rmtree(work, ignore_errors=True)

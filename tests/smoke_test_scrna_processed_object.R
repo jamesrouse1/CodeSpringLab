@@ -37,11 +37,13 @@ object$seurat_clusters <- factor(rep(c("0", "1"), each = ncol(object) / 2L))
 Seurat::Idents(object) <- object$seurat_clusters
 object$cell_type <- ifelse(object$seurat_clusters == "0", "Type A", "Type B")
 
+object$condition <- rep(c("control", "treated"), length.out = ncol(object))
+object$sample_id <- rep(c("donor_1", "donor_2"), length.out = ncol(object))
 source_object <- file.path(work, "processed.rds")
 saveRDS(object, source_object)
 source_md5 <- unname(tools::md5sum(source_object))
 manifest <- file.path(work, "samples.tsv")
-utils::write.table(data.frame(sample_id = "fixture", input_path = source_object), manifest, sep = "\t", row.names = FALSE, quote = FALSE)
+utils::write.table(data.frame(sample_id = "fixture", input_path = source_object, condition = ""), manifest, sep = "\t", row.names = FALSE, quote = FALSE)
 marker_file <- file.path(work, "mouse_markers.tsv")
 utils::write.table(data.frame(cell_type = rep(c("Type A", "Type B"), each = 2L), gene = c("MouseA1", "MouseA2", "MouseB1", "MouseB2")), marker_file, sep = "\t", row.names = FALSE, quote = FALSE)
 ortholog_file <- file.path(work, "orthologs.tsv")
@@ -59,6 +61,8 @@ run <- function(stage) {
 }
 run("inspect")
 stopifnot(file.exists(file.path(output, "objects", "processed_seurat.rds")))
+resumed <- readRDS(file.path(output, "objects", "processed_seurat.rds"))
+stopifnot(setequal(resumed$input_sample_id, object$sample_id), setequal(resumed$condition, object$condition))
 run("annotate")
 stopifnot(
   identical(unname(tools::md5sum(source_object)), source_md5),

@@ -23,9 +23,29 @@ write_10x <- function(sample_id, batch_shift) {
   counts[1:20, 1:60] <- counts[1:20, 1:60] + rpois(20 * 60, 2)
   counts[21:40, 61:120] <- counts[21:40, 61:120] + rpois(20 * 60, 2)
   counts[41:70, ] <- counts[41:70, ] + batch_shift
+  counts <- rbind(counts, Antibody1 = 50)
+  types <- c(rep("Gene Expression", length(genes)), "Antibody Capture")
+  if (batch_shift) {
+    path <- file.path(path, "filtered_feature_bc_matrix.h5")
+    h5 <- hdf5r::H5File$new(path, "w")
+    group <- h5$create_group("matrix")
+    features <- group$create_group("features")
+    sparse <- as(counts, "dgCMatrix")
+    group[["data"]] <- sparse@x
+    group[["indices"]] <- sparse@i
+    group[["indptr"]] <- sparse@p
+    group[["shape"]] <- dim(sparse)
+    group[["barcodes"]] <- colnames(counts)
+    features[["name"]] <- rownames(counts)
+    features[["feature_type"]] <- types
+    h5$close_all()
+    return(path)
+  }
   Matrix::writeMM(Matrix(counts, sparse = TRUE), file.path(path, "matrix.mtx"))
-  utils::write.table(data.frame(id = paste0("ENSG", seq_along(genes)), gene = genes, type = "Gene Expression"), file.path(path, "features.tsv"), sep = "\t", row.names = FALSE, col.names = FALSE, quote = FALSE)
-  utils::write.table(colnames(counts), file.path(path, "barcodes.tsv"), sep = "\t", row.names = FALSE, col.names = FALSE, quote = FALSE)
+  stream <- gzfile(file.path(path, "features.tsv.gz"), "wt")
+  utils::write.table(data.frame(id = seq_len(nrow(counts)), gene = rownames(counts), type = types), stream, sep = "\t", row.names = FALSE, col.names = FALSE, quote = FALSE)
+  close(stream)
+  writeLines(colnames(counts), file.path(path, "barcodes.tsv"))
   path
 }
 

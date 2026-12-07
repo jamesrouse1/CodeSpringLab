@@ -54,7 +54,7 @@ try:
 except ValueError:
     # The name may already be registered when a worker reuses a Python process.
     pass
-sc.settings.set_figure_params(color_map=JP_COLOR_MAP_NAME, dpi=160)
+mpl.rcParams.update({"image.cmap": JP_COLOR_MAP_NAME, "figure.dpi": 160})
 
 
 QUALITATIVE_COLORS = [
@@ -213,40 +213,57 @@ def input_kind(path: Path):
     suffix = path.suffix.lower()
     if suffix == ".h5ad":
         return "scanpy_h5ad"
-    if path.is_dir():
+    if path.is_dir() or suffix == ".h5":
+        if any(re.fullmatch(r"(?:.+_)?raw_(?:feature_bc_matrix|gene_bc_matrices)(?:[.]h5)?", part, re.I) for part in path.parts):
+            raise SystemExit(f"Select the filtered Cell Ranger output. The raw barcode matrix includes uncalled droplets: {path}")
         return "filtered_10x_matrix"
-    raise SystemExit(f"Unsupported input type: {path}. Scanpy accepts .h5ad and filtered 10x matrix directories.")
+    raise SystemExit(f"Unsupported input type: {path}. Choose an AnnData H5AD, filtered 10x MEX directory or Cell Ranger H5.")
 
 
 def read_10x_matrix(path: Path):
-    try:
-        # Never place a Scanpy cache next to a user-owned source matrix.
-        return sc.read_10x_mtx(path, var_names="gene_symbols", cache=False)
-    except FileNotFoundError:
-        matrix = next((x for x in (path / "matrix.mtx", path / "matrix.mtx.gz") if x.exists()), None)
-        features = next((x for x in (path / "features.tsv", path / "features.tsv.gz", path / "genes.tsv", path / "genes.tsv.gz") if x.exists()), None)
-        barcodes = next((x for x in (path / "barcodes.tsv", path / "barcodes.tsv.gz") if x.exists()), None)
-        if not matrix or not features or not barcodes:
-            raise SystemExit(f"A filtered 10x matrix directory needs matrix.mtx(.gz), features.tsv/genes.tsv(.gz), and barcodes.tsv(.gz): {path}")
-        x = sc.read_mtx(matrix).T
-        feature_frame = pd.read_csv(features, sep="\t", header=None, dtype=str)
-        barcode_frame = pd.read_csv(barcodes, sep="\t", header=None, dtype=str)
-        x.var_names = feature_frame.iloc[:, 1 if feature_frame.shape[1] > 1 else 0].astype(str).values
-        x.obs_names = barcode_frame.iloc[:, 0].astype(str).values
-        if feature_frame.shape[1] > 1:
-            x.var["gene_ids"] = feature_frame.iloc[:, 0].astype(str).values
-        return x
+    if path.is_file():
+        x = sc.read_10x_h5(path, gex_only=True)
+    else:
+        def pick(*names):
+            for name in names:
+                for suffix in ("", ".gz"):
+                    candidate = path / (name + suffix)
+                    if candidate.is_file():
+                        return candidate
+            raise ValueError(f"Missing {names[0]} (plain or gzipped) in {path}")
+
+        x = sc.read_mtx(pick("matrix.mtx")).T
+        features = pd.read_csv(pick("features.tsv", "genes.tsv"), sep="\t", header=None, dtype=str, keep_default_na=False)
+        barcodes = pd.read_csv(pick("barcodes.tsv"), sep="\t", header=None, dtype=str, keep_default_na=False)
+        if x.shape != (len(barcodes), len(features)):
+            raise ValueError(f"Matrix dimensions disagree with the features or barcodes in {path}")
+        if features.shape[1] >= 3:
+            genes = features.iloc[:, 2] == "Gene Expression"
+            x = x[:, genes.to_numpy()].copy()
+            features = features.loc[genes]
+        x.var_names = features.iloc[:, min(1, features.shape[1] - 1)].to_numpy()
+        x.var["gene_ids"] = features.iloc[:, 0].to_numpy()
+        x.obs_names = barcodes.iloc[:, 0].to_numpy()
+    if x.n_vars == 0:
+        raise ValueError(f"No Gene Expression features in {path}")
+    if not x.obs_names.is_unique:
+        raise ValueError(f"Duplicate cell barcodes in {path}")
+    if not counts_like(x.X):
+        raise ValueError(f"Expected nonnegative integer RNA counts in {path}")
+    return x
 
 
 def counts_like(matrix) -> bool:
-    """Conservatively distinguish raw UMI counts from normalized expression."""
-    values = getattr(matrix, "data", matrix)
-    values = np.asarray(values).ravel()
-    if values.size == 0:
-        return True
-    if values.size > 100_000:
-        values = values[np.linspace(0, values.size - 1, 100_000, dtype=int)]
-    return bool(np.nanmin(values) >= 0 and np.allclose(values, np.rint(values), rtol=0, atol=1e-8))
+    """Validate dense or sparse counts in bounded chunks."""
+    from scipy.sparse import issparse
+    if matrix is None:
+        return False
+    values = np.asarray(matrix.data if issparse(matrix) else matrix).ravel()
+    for start in range(0, values.size, 1_000_000):
+        chunk = values[start:start + 1_000_000]
+        if not (np.isfinite(chunk).all() and (chunk >= 0).all() and np.allclose(chunk, np.rint(chunk), rtol=0, atol=1e-8)):
+            return False
+    return True
 
 
 def categorical_plot_column(adata):
@@ -312,7 +329,8 @@ def save_input_umap(adata, sample_id: str, figures: Path):
     color = categorical_plot_column(adata)
     apply_categorical_colors(adata, color)
     fig, ax = plt.subplots(figsize=(8, 6))
-    sc.pl.umap(adata, color=color, ax=ax, show=False, title="UMAP supplied with input object", frameon=False, color_map=JP_COLOR_MAP_NAME)
+    basis = next(key for key in adata.obsm if key.lower() in {"x_umap", "umap"})
+    sc.pl.embedding(adata, basis=basis, color=color, ax=ax, show=False, title="UMAP supplied with input object", frameon=False, color_map=JP_COLOR_MAP_NAME)
     fig.tight_layout()
     safe_sample = "".join(char if char.isalnum() or char in "._-" else "_" for char in sample_id)
     fig.savefig(figures / f"00_input_umap_{safe_sample}.png", dpi=160)
@@ -329,27 +347,21 @@ def read_one(row, figures: Path):
         raw_layer = next((name for name in ("counts", "raw") if name in x.layers and counts_like(x.layers[name])), None)
         if raw_layer is not None:
             raw_count_source = f"layers['{raw_layer}']"
-            status = input_status_one(x, str(row.sample_id), kind, raw_count_source)
-            save_input_umap(x, str(row.sample_id), figures)
-            x.X = x.layers[raw_layer].copy()
-        elif x.raw is not None:
+        elif x.raw is not None and counts_like(x.raw.X):
             raw_count_source = "raw"
-            status = input_status_one(x, str(row.sample_id), kind, raw_count_source)
-            save_input_umap(x, str(row.sample_id), figures)
-            x = x.raw.to_adata()
         elif counts_like(x.X):
             raw_count_source = "X"
-            status = input_status_one(x, str(row.sample_id), kind, raw_count_source)
-            save_input_umap(x, str(row.sample_id), figures)
         else:
-            raw_count_source = "unavailable"
-            status = input_status_one(x, str(row.sample_id), kind, raw_count_source)
-            save_input_umap(x, str(row.sample_id), figures)
-        if not counts_like(x.X):
             raise SystemExit(
                 f"{path} does not expose raw integer-like counts in X, layers['counts'/'raw'], or raw. "
-                "A full QC/normalization workflow must start from raw counts; export a raw-count AnnData object or use a filtered 10x matrix."
+                "Export an AnnData object with raw counts or select a filtered 10x matrix."
             )
+        status = input_status_one(x, str(row.sample_id), kind, raw_count_source)
+        save_input_umap(x, str(row.sample_id), figures)
+        if raw_layer is not None:
+            x.X = x.layers[raw_layer].copy()
+        elif raw_count_source == "raw":
+            x = x.raw.to_adata()
     else:
         x = read_10x_matrix(path)
         raw_count_source = "X"
@@ -359,6 +371,13 @@ def read_one(row, figures: Path):
     x.obs["source_barcode"] = x.obs_names.astype(str)
     x.obs_names = [f"{row.sample_id}_{barcode}" for barcode in x.obs_names]
     for key, value in row._asdict().items():
+        if key in x.obs and (pd.isna(value) or str(value) == ""):
+            continue
+        if kind == "scanpy_h5ad" and key in {"sample_id", "capture_id"} and key in x.obs and x.obs[key].nunique() > 1:
+            backup = "input_" + key
+            while backup in x.obs:
+                backup = "input_" + backup
+            x.obs[backup] = x.obs[key]
         x.obs[key] = str(value)
     x.obs["input_kind"] = kind
     return x, status
@@ -668,19 +687,18 @@ def run_scrublet(adata, p, tables: Path, figures: Path):
     adata.obs["doublet_score"] = np.nan
     adata.obs["predicted_doublet"] = False
     report = []
-    if method == "none":
-        report.append({"capture_id": "all", "sample_ids": ",".join(sorted(adata.obs["sample_id"].astype(str).unique())), "method": "none", "expected_doublet_rate": np.nan if p["doublet_rate"] <= 0 else p["doublet_rate"], "rate_source": "automatic" if p["doublet_rate"] <= 0 else "global override", "cells_before": adata.n_obs, "predicted_doublets": 0, "removed_doublets": 0, "note": "Doublet removal disabled"})
-        pd.DataFrame(report).to_csv(tables / "doublet_summary_by_sample.tsv", sep="\t", index=False)
-        pd.DataFrame(report).to_csv(tables / "doublet_summary_by_capture.tsv", sep="\t", index=False)
-        calls = adata.obs[["sample_id", "capture_id", "doublet_score", "predicted_doublet"]].copy()
-        calls.insert(0, "cell", adata.obs_names)
-        calls["removed_as_doublet"] = False
-        calls.to_csv(tables / "doublet_calls.tsv", sep="\t", index=False)
-        adata.uns["codespring_doublets_removed"] = 0
-        return adata
     capture_col = "capture_id" if "capture_id" in adata.obs else "sample_id" if "sample_id" in adata.obs else None
     groups = [(str(name), list(idx)) for name, idx in adata.obs.groupby(capture_col, observed=True).groups.items()] if capture_col else [("all", list(adata.obs_names))]
     for capture_id, cells in groups:
+        if method == "none":
+            metadata = adata.obs.loc[cells]
+            report.append({
+                "capture_id": capture_id, "sample_ids": ",".join(sorted(metadata["sample_id"].astype(str).unique())),
+                "method": "none", "expected_doublet_rate": np.nan, "rate_source": "disabled",
+                "cells_before": len(cells), "predicted_doublets": 0, "removed_doublets": 0,
+                "note": "Doublet removal disabled",
+            })
+            continue
         sub = adata[cells].copy()
         sample_ids = ",".join(sorted(sub.obs["sample_id"].astype(str).unique()))
         expected_rate = p["doublet_rate"] if p["doublet_rate"] > 0 else min(0.15, max(0.008, 0.008 * sub.n_obs / 1000.0))
@@ -715,7 +733,8 @@ def run_scrublet(adata, p, tables: Path, figures: Path):
                 raise SystemExit(f"Scrublet failed for {capture_id}: {exc}") from exc
             report.append({"capture_id": capture_id, "sample_ids": sample_ids, "method": "scrublet", "expected_doublet_rate": expected_rate, "rate_source": rate_source, "cells_before": sub.n_obs, "predicted_doublets": 0, "removed_doublets": 0, "note": f"Automatic Scrublet skipped after error: {exc}"})
     adata.obs["predicted_doublet"] = adata.obs["predicted_doublet"].astype(bool)
-    save_doublet_plot(adata, figures)
+    if method != "none":
+        save_doublet_plot(adata, figures)
     pd.DataFrame(report).to_csv(tables / "doublet_summary_by_sample.tsv", sep="\t", index=False)
     pd.DataFrame(report).to_csv(tables / "doublet_summary_by_capture.tsv", sep="\t", index=False)
     calls = adata.obs[["sample_id", "capture_id", "doublet_score", "predicted_doublet"]].copy()
@@ -1250,7 +1269,7 @@ def main():
     if stage in {"inspect", "all"}:
         samples.to_csv(tables / "sample_manifest_used.tsv", sep="\t", index=False)
         inputs = [read_one(row, figures) for row in samples.itertuples(index=False)]
-        adata = ad.concat([item[0] for item in inputs], join="outer", merge="same", index_unique=None, fill_value=0)
+        adata = inputs[0][0] if len(inputs) == 1 else ad.concat([item[0] for item in inputs], join="outer", merge="same", index_unique=None, fill_value=0)
         adata.var_names_make_unique()
         pd.DataFrame([item[1] for item in inputs]).to_csv(tables / "input_processing_detected.tsv", sep="\t", index=False)
         # Inspect produces an unfiltered QC overview first. Users can then
@@ -1287,7 +1306,16 @@ def main():
                         break
             adata.uns["codespring_integration"] = "existing input object"
             adata.uns["codespring_doublets_removed"] = 0
-            write_h5ad_checkpoint(adata, processed_object)
+            # Downstream marker and signature tools require a log-normalized
+            # raw slot, including when the supplied X contained integer counts.
+            processed = adata.copy()
+            processed.layers["counts"] = processed.X.copy()
+            processed.uns.pop("log1p", None)
+            sc.pp.normalize_total(processed, target_sum=1e4)
+            sc.pp.log1p(processed)
+            processed.raw = processed
+            write_h5ad_checkpoint(processed, processed_object)
+            del processed
         write_h5ad_checkpoint(adata, input_checkpoint)
         mark_complete("inspect")
         if stage == "inspect":

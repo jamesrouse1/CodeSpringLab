@@ -288,24 +288,76 @@ input_kind <- function(path) {
   lower <- tolower(path)
   if (grepl("\\.rds$", lower)) return("seurat_rds")
   if (grepl("\\.h5ad$", lower)) return("scanpy_h5ad")
-  if (dir.exists(path)) return("filtered_10x_matrix")
-  stop("Unsupported input type: ", path, ". Use a Seurat .rds or filtered 10x matrix directory.")
+  if (dir.exists(path) || grepl("[.]h5$", lower)) {
+    if (grepl("(^|/)([^/]+_)?raw_(feature_bc_matrix|gene_bc_matrices)([.]h5)?(/|$)", lower)) {
+      stop("Select the filtered Cell Ranger output. The raw barcode matrix includes uncalled droplets: ", path)
+    }
+    return("filtered_10x_matrix")
+  }
+  stop("Unsupported input: ", path, ". Choose a Seurat RDS, filtered 10x MEX directory or Cell Ranger H5.")
+}
+
+validate_rna_counts <- function(counts, path) {
+  if (nrow(counts) < 1L || ncol(counts) < 1L) stop("The RNA count matrix is empty in ", path)
+  check <- function(values) {
+    if (any(!is.finite(values) | values < 0 | values != round(values))) {
+      stop("Expected finite, nonnegative integer RNA counts in ", path,
+           ". Select the original RNA count assay or a filtered Cell Ranger matrix.")
+    }
+  }
+  if (inherits(counts, "sparseMatrix") && "x" %in% methods::slotNames(counts)) {
+    values <- counts@x
+    if (length(values)) for (start in seq(1, length(values), by = 1e6)) {
+      check(values[start:min(start + 1e6 - 1, length(values))])
+    }
+  } else {
+    # Bound memory for dense and disk-backed assays.
+    step <- max(1L, floor(1e6 / nrow(counts)))
+    for (start in seq(1, ncol(counts), by = step)) {
+      check(as.matrix(counts[, start:min(start + step - 1, ncol(counts)), drop = FALSE]))
+    }
+  }
 }
 
 read_10x_matrix <- function(path) {
-  value <- tryCatch(Seurat::Read10X(path), error = function(e) NULL)
-  if (!is.null(value)) return(value)
+  if (!dir.exists(path)) {
+    if (!requireNamespace("hdf5r", quietly = TRUE)) stop("Reading a Cell Ranger H5 requires hdf5r in the Seurat runtime.")
+    file <- hdf5r::H5File$new(path, mode = "r")
+    on.exit(file$close_all())
+    if (!file$exists("matrix/features/feature_type")) stop("Expected a Cell Ranger feature-barcode H5. For older genome-specific matrices use the filtered MEX directory: ", path)
+    types <- file[["matrix/features/feature_type"]][]
+    genes <- which(types == "Gene Expression")
+    if (!length(genes)) stop("No Gene Expression features in ", path)
+    # Read the Cell Ranger CSC arrays directly so that a one-gene modality
+    # remains a two-dimensional sparse matrix.
+    group <- file[["matrix"]]
+    counts <- Matrix::sparseMatrix(i = group[["indices"]][], p = group[["indptr"]][],
+      x = as.numeric(group[["data"]][]), dims = group[["shape"]][], index1 = FALSE,
+      dimnames = list(NULL, group[["barcodes"]][]))
+    counts <- counts[genes, , drop = FALSE]
+    rownames(counts) <- make.unique(group[["features/name"]][][genes])
+    return(counts)
+  }
   pick <- function(stems) {
-    hits <- unlist(lapply(stems, function(stem) c(file.path(path, stem), file.path(path, paste0(stem, ".gz")))), use.names = FALSE)
-    hit <- hits[file.exists(hits)]
-    if (!length(hit)) return("")
-    hit[[1]]
+    paths <- file.path(path, c(stems, paste0(stems, ".gz")))
+    matches <- paths[file.exists(paths)]
+    if (!length(matches)) stop("Missing ", stems[[1]], " (plain or gzipped) in ", path)
+    matches[[1]]
   }
-  matrix_file <- pick(c("matrix.mtx")); feature_file <- pick(c("features.tsv", "genes.tsv")); barcode_file <- pick(c("barcodes.tsv"))
-  if (!nzchar(matrix_file) || !nzchar(feature_file) || !nzchar(barcode_file)) {
-    stop("A filtered 10x matrix directory must contain matrix.mtx(.gz), features.tsv/genes.tsv(.gz), and barcodes.tsv(.gz): ", path)
-  }
-  Seurat::ReadMtx(mtx = matrix_file, features = feature_file, cells = barcode_file, feature.column = 2)
+  features <- utils::read.delim(pick(c("features.tsv", "genes.tsv")), header = FALSE,
+    colClasses = "character", quote = "", comment.char = "", na.strings = character())
+  barcodes <- readLines(pick("barcodes.tsv"), warn = FALSE)
+  matrix_file <- pick("matrix.mtx")
+  stream <- if (endsWith(matrix_file, ".gz")) gzfile(matrix_file, "rt") else file(matrix_file, "rt")
+  on.exit(close(stream))
+  counts <- Matrix::readMM(stream)
+  if (nrow(counts) != nrow(features) || ncol(counts) != length(barcodes)) stop("Matrix dimensions disagree with the features or barcodes in ", path)
+  genes <- if (ncol(features) >= 3L) which(features[[3]] == "Gene Expression") else seq_len(nrow(features))
+  if (!length(genes)) stop("No Gene Expression features in ", path)
+  counts <- counts[genes, , drop = FALSE]
+  rownames(counts) <- make.unique(features[[min(2L, ncol(features))]][genes])
+  colnames(counts) <- barcodes
+  counts
 }
 
 assay_layers_safe <- function(obj, assay) {
@@ -363,7 +415,8 @@ read_one <- function(row) {
     scanpy_h5ad = stop("AnnData .h5ad input requires the Scanpy engine. CodeSpringApp chooses it automatically."),
     filtered_10x_matrix = {
       counts <- read_10x_matrix(path)
-      if (is.list(counts)) counts <- counts[[if ("Gene Expression" %in% names(counts)) "Gene Expression" else 1]]
+      if (anyDuplicated(colnames(counts))) stop("Duplicate cell barcodes in ", path)
+      validate_rna_counts(counts, path)
       Seurat::CreateSeuratObject(counts = counts, project = sample_id, min.cells = params$min_cells_per_gene)
     }
   )
@@ -374,7 +427,10 @@ read_one <- function(row) {
   if ("cell" %in% colnames(obj@meta.data)) names(obj@meta.data)[names(obj@meta.data) == "cell"] <- "input_cell"
   if (!"RNA" %in% names(obj@assays)) {
     assay <- DefaultAssay(obj)
-    if (!nzchar(assay)) stop("No usable expression assay was found for ", sample_id)
+    if (!nzchar(assay) || toupper(assay) %in% c("ADT", "ATAC", "PEAKS", "HTO", "SCT", "INTEGRATED", "PREDICTION.SCORE") ||
+        inherits(obj[[assay]], c("ChromatinAssay", "SCTAssay"))) {
+      stop("Select an object with a raw RNA count assay for ", sample_id, ". Available assays: ", paste(names(obj@assays), collapse = ", "))
+    }
     if (!length(grep("^counts($|\\.)", assay_layers_safe(obj, assay), value = TRUE))) {
       stop("Seurat input ", sample_id, " has no RNA assay with raw count layers. A full QC/normalization workflow must start from raw counts.")
     }
@@ -383,6 +439,9 @@ read_one <- function(row) {
   input_status <- input_status_one(obj, sample_id, kind)
   rna_count_layers <- grep("^counts($|\\.)", assay_layers_safe(obj, "RNA"), value = TRUE)
   if (!length(rna_count_layers)) stop("Seurat input ", sample_id, " has no raw RNA count layer. A full QC/normalization workflow must start from raw counts.")
+  if (kind == "seurat_rds") {
+    for (layer in rna_count_layers) validate_rna_counts(SeuratObject::LayerData(obj, assay = "RNA", layer = layer), path)
+  }
   # Existing Seurat v5 objects may keep one count layer per sample. Join only
   # those raw layers before QC; normalized/integrated layers remain preserved
   # in the source object and are recorded in the provenance table.
@@ -394,7 +453,17 @@ read_one <- function(row) {
   obj$source_barcode <- colnames(obj)
   obj <- Seurat::RenameCells(obj, add.cell.id = sample_id)
   # Add all manifest fields as cell-level metadata.
-  for (field in names(row)) obj[[field]] <- rep(as.character(row[[field]]), ncol(obj))
+  for (field in names(row)) {
+    value <- as.character(row[[field]])
+    if (field %in% colnames(obj@meta.data) && (is.na(value) || !nzchar(value))) next
+    if (kind == "seurat_rds" && field %in% c("sample_id", "capture_id") && field %in% names(obj@meta.data) &&
+        length(unique(obj@meta.data[[field]])) > 1L) {
+      backup <- paste0("input_", field)
+      while (backup %in% names(obj@meta.data)) backup <- paste0("input_", backup)
+      obj[[backup]] <- obj@meta.data[[field]]
+    }
+    obj[[field]] <- rep(value, ncol(obj))
+  }
   obj[["input_kind"]] <- rep(kind, ncol(obj))
   obj@misc$codespring_input_status <- input_status
   if (identical(kind, "seurat_rds")) save_input_umap(obj, sample_id)
