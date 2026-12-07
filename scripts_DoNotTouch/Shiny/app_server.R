@@ -1646,11 +1646,15 @@ volcano_label_rows <- function(plot_df, mode, manual_genes, max_labels, p_cutoff
 }
 
 draw_volcano_plot <- function(plot_df, label_rows, title, p_col, p_cutoff, lfc_cutoff, style, palette_style,
-                              point_size, point_alpha, label_size, show_thresholds, show_grid, font_family) {
+                              point_size, point_alpha, label_size, show_thresholds, show_grid, font_family, y_limits = NULL) {
   validate(need(!is.null(plot_df) && nrow(plot_df) > 0, "No differential expression rows are available for this volcano plot."))
   pal <- volcano_palette_colors(palette_style)
   theme <- volcano_theme_options(style)
   label_hits <- plot_df[label_rows, , drop = FALSE]
+  if (!is.null(y_limits)) {
+    visible <- label_hits$neg_log10_p >= y_limits[1] & label_hits$neg_log10_p <= y_limits[2]
+    label_hits <- label_hits[visible, , drop = FALSE]
+  }
 
   if (requireNamespace("ggplot2", quietly = TRUE) && requireNamespace("ggrepel", quietly = TRUE)) {
     plot_df$status <- factor(plot_df$status, levels = c("Down", "Other", "Up"))
@@ -1660,6 +1664,10 @@ draw_volcano_plot <- function(plot_df, label_rows, title, p_col, p_cutoff, lfc_c
       ggplot2::aes(x = log2FoldChange, y = neg_log10_p, color = status)
     )
     p <- p + ggplot2::theme_classic(base_family = font_family)
+    if (!is.null(y_limits)) {
+      p <- p + ggplot2::scale_y_continuous(expand = c(0, 0)) +
+        ggplot2::coord_cartesian(ylim = y_limits)
+    }
     if (isTRUE(show_grid)) {
       p <- p + ggplot2::theme(panel.grid.major = ggplot2::element_line(color = theme$grid, linewidth = 0.25),
                               panel.grid.minor = ggplot2::element_blank())
@@ -1730,7 +1738,8 @@ draw_volcano_plot <- function(plot_df, label_rows, title, p_col, p_cutoff, lfc_c
   xpad <- max(0.5, diff(xlim) * 0.08)
   ypad <- max(0.5, diff(ylim) * 0.08)
   xlim <- xlim + c(-xpad, xpad)
-  ylim <- c(0, ylim[2] + ypad)
+  ylim <- if (is.null(y_limits)) c(0, ylim[2] + ypad) else y_limits
+  if (!is.null(y_limits)) par(yaxs = "i")
 
   plot(x, y, type = "n", xlim = xlim, ylim = ylim, xlab = "log2 fold change",
        ylab = paste0("-log10(", p_col, ")"), main = title, cex.main = 1.15, font.main = 2, bty = "l")
@@ -1745,7 +1754,7 @@ draw_volcano_plot <- function(plot_df, label_rows, title, p_col, p_cutoff, lfc_c
   points(x, y, pch = 16, col = adjustcolor(cols, alpha.f = as.numeric(value_or(point_alpha, 0.72))), cex = as.numeric(value_or(point_size, 2.5)))
   if (nrow(label_hits)) {
     text(label_hits$log2FoldChange, label_hits$neg_log10_p, labels = label_hits$gene_label,
-         pos = 3, cex = as.numeric(value_or(label_size, 2.5)), col = pal[["selected"]], xpd = NA)
+         pos = 3, cex = as.numeric(value_or(label_size, 2.5)), col = pal[["selected"]], xpd = if (is.null(y_limits)) NA else FALSE)
   }
   legend("topright", legend = c("Up", "Down", "Other"),
          col = c(pal[["up"]], pal[["down"]], pal[["nonsig"]]), pch = 16, bty = "n", text.col = theme$fg, cex = 0.85)
@@ -2101,6 +2110,13 @@ app_tabs <- list(
                 numericInput("volcano_label_lfc_cutoff", "Minimum |log2FC|", value = 1, min = 0, step = "any")),
               numericInput("volcano_max_labels", "Maximum labels", value = 20, min = 0, max = 100, step = 1)
             )),
+          tags$fieldset(class = "volcano-control-group",
+            tags$legend("Y-axis range"),
+            checkboxInput("volcano_auto_y", "Automatic limits", value = TRUE),
+            conditionalPanel("input.volcano_auto_y === false",
+              div(class = "volcano-cutoffs",
+                numericInput("volcano_y_min", "Minimum −log10(p)", value = 0, min = 0, step = "any"),
+                numericInput("volcano_y_max", "Maximum −log10(p)", value = 10, min = 0, step = "any")))),
           tags$details(class = "volcano-options",
             tags$summary("Plot appearance"),
             selectInput(
@@ -2228,9 +2244,10 @@ app_tabs <- list(
           tabPanel("PCA", plotOutput("pca_plot", height = "620px")),
           tabPanel("Volcano",
             div(class = "volcano-figure", plotOutput("deg_volcano_plot", height = "auto")),
-            div(class = "volcano-export",
+            if (nrow(completed_deseq_catalog)) div(class = "volcano-export",
               textInput("volcano_filename", "PNG filename", value = "", placeholder = "Use comparison name"),
-              actionButton("save_volcano_btn", "Save volcano plot", icon = icon("save")))),
+              downloadButton("download_volcano_png", "Download PNG", class = "btn-primary"),
+              actionButton("save_volcano_btn", "Save to project", icon = icon("save")))),
           tabPanel("Heatmap", textInput("heatmap_filename", "Filename", value = ""), actionButton("save_heatmap_btn", "Save heatmap"), plotOutput("deg_heatmap_plot", height = "700px"))
         )
       )
@@ -4299,7 +4316,18 @@ server <- function(input, output, session) {
                                max_labels <= 100 && max_labels == floor(max_labels)), "Enter a whole number of labels from 0 to 100."))
       }
       label_rows <- volcano_label_rows(plot_df, mode, input$volcano_label_genes, max_labels, label_p, label_lfc)
-      list(plot_df = plot_df, label_rows = label_rows, p_col = p_col, color_p = color_p, color_lfc = color_lfc)
+      y_limits <- NULL
+      if (identical(input$volcano_auto_y, FALSE)) {
+        lower <- input$volcano_y_min
+        upper <- input$volcano_y_max
+        validate(need(length(lower) == 1 && is.finite(lower) && lower >= 0,
+                      "Enter a finite, nonnegative Y-axis minimum."),
+                 need(length(upper) == 1 && is.finite(upper) && upper > lower,
+                      "Enter a finite Y-axis maximum greater than the minimum."))
+        y_limits <- c(lower, upper)
+      }
+      list(plot_df = plot_df, label_rows = label_rows, p_col = p_col, color_p = color_p,
+           color_lfc = color_lfc, y_limits = y_limits)
     })
 
     render_current_volcano <- function(vp) {
@@ -4310,6 +4338,7 @@ server <- function(input, output, session) {
         p_col = vp$p_col,
         p_cutoff = vp$color_p,
         lfc_cutoff = vp$color_lfc,
+        y_limits = vp$y_limits,
         style = value_or(input$volcano_style, "publication"),
         palette_style = value_or(input$volcano_palette, "publication"),
         point_size = value_or(input$volcano_point_size, 2.5),
@@ -4329,8 +4358,7 @@ server <- function(input, output, session) {
       as.numeric(value_or(input$volcano_plot_height, 700))
     })
 
-    observeEvent(input$save_volcano_btn, {
-      vp <- volcano_plot_state()
+    volcano_png_filename <- function() {
       label_suffix <- if (identical(plot_effective_label_mode(), "gene_name")) "gene_name" else "gene_id"
       default_name <- sprintf(
         "volcano_%s_%s_vs_%s_%s.png",
@@ -4340,10 +4368,13 @@ server <- function(input, output, session) {
         label_suffix
       )
       filename <- sanitize_filename(input$volcano_filename)
-      if (!nzchar(filename)) filename <- default_name
+      if (!nzchar(filename)) filename <- sanitize_filename(default_name)
       if (!grepl("\\.png$", filename, ignore.case = TRUE)) filename <- paste0(filename, ".png")
-      out_path <- file.path(deseq2_result_dir(plot_effective_label_mode()), filename)
-      dir.create(dirname(out_path), recursive = TRUE, showWarnings = FALSE)
+      filename
+    }
+
+    write_volcano_png <- function(out_path) {
+      vp <- volcano_plot_state()
       display_width <- as.numeric(value_or(input$volcano_plot_width, 900))
       display_height <- as.numeric(value_or(input$volcano_plot_height, 700))
       save_mode <- value_or(input$volcano_save_mode, "double")
@@ -4358,6 +4389,18 @@ server <- function(input, output, session) {
       }
       png(out_path, width = save_width, height = save_height, units = "px", res = save_res)
       tryCatch(render_current_volcano(vp), finally = dev.off())
+    }
+
+    output$download_volcano_png <- downloadHandler(
+      filename = volcano_png_filename,
+      content = write_volcano_png,
+      contentType = "image/png"
+    )
+
+    observeEvent(input$save_volcano_btn, {
+      out_path <- file.path(deseq2_result_dir(plot_effective_label_mode()), volcano_png_filename())
+      dir.create(dirname(out_path), recursive = TRUE, showWarnings = FALSE)
+      write_volcano_png(out_path)
       showNotification(sprintf("Saved volcano plot to %s", out_path), type = "message", duration = 6)
     })
 

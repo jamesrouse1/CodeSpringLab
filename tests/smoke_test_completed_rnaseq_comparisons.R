@@ -72,6 +72,7 @@ ui_text <- paste(as.character(app_env$ui), collapse = "\n")
 server_text <- paste(deparse(body(app_env$server)), collapse = "\n")
 stopifnot(
   grepl("download_selected_rna_file", ui_text, fixed = TRUE),
+  grepl("download_volcano_png", ui_text, fixed = TRUE),
   grepl("rna-trigger-file-download", ui_text, fixed = TRUE),
   grepl("validated_rna_result_file", server_text, fixed = TRUE),
   grepl("confirm_delete_rna_file", server_text, fixed = TRUE),
@@ -96,9 +97,30 @@ shiny::testServer(app_env$server, {
   session$setInputs(volcano_label_mode = "manual", volcano_label_genes = "D")
   state <- volcano_plot_state()
   stopifnot(identical(state$plot_df$gene_label[state$label_rows], "D"), nzchar(output$deg_volcano_plot$src))
-  session$setInputs(volcano_filename = "fixture_export.png", save_volcano_btn = 1L)
+  stopifnot(is.null(state$y_limits))
+  session$setInputs(volcano_auto_y = FALSE, volcano_y_min = 0.5, volcano_y_max = 2.5,
+                    volcano_filename = "fixture_export", volcano_save_mode = "custom",
+                    volcano_save_width = 760, volcano_save_height = 640, volcano_save_res = 96)
+  zoomed <- volcano_plot_state()
+  stopifnot(identical(zoomed$y_limits, c(0.5, 2.5)), identical(zoomed$plot_df, state$plot_df),
+            identical(zoomed$label_rows, state$label_rows), nzchar(output$deg_volcano_plot$src))
+  downloaded <- output$download_volcano_png
+  stopifnot(identical(basename(downloaded), "fixture_export.png"))
+  header <- file(downloaded, "rb")
+  signature <- readBin(header, "raw", 8)
+  seek(header, where = 16, origin = "start")
+  dims <- readBin(header, integer(), 2, size = 4, endian = "big")
+  close(header)
+  stopifnot(identical(signature, as.raw(c(137, 80, 78, 71, 13, 10, 26, 10))), identical(dims, c(760L, 640L)))
+  session$setInputs(save_volcano_btn = 1L)
   export_path <- file.path(app_env$deseq2_result_dir(plot_effective_label_mode()), "fixture_export.png")
   stopifnot(file.exists(export_path), identical(readBin(export_path, "raw", 8), as.raw(c(137, 80, 78, 71, 13, 10, 26, 10))))
+  stopifnot(identical(unname(tools::md5sum(downloaded)), unname(tools::md5sum(export_path))))
+  session$setInputs(volcano_y_max = 0.5)
+  error <- tryCatch({ volcano_plot_state(); NULL }, validation = identity)
+  stopifnot(inherits(error, "validation"))
+  session$setInputs(volcano_auto_y = TRUE)
+  stopifnot(is.null(volcano_plot_state()$y_limits))
   session$setInputs(volcano_p_cutoff = -0.1)
   error <- tryCatch({ volcano_plot_state(); NULL }, validation = identity)
   stopifnot(inherits(error, "validation"), grepl("color p-value", conditionMessage(error), fixed = TRUE))
