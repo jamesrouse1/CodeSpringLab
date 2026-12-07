@@ -24,7 +24,9 @@ writeLines(
   file.path(data_dir, "deseq2", "normalized_counts_Treated_vs_Control(ref).txt")
 )
 writeLines(
-  "gene\tbaseMean\tlog2FoldChange\tpvalue\tpadj",
+  c("gene\tbaseMean\tlog2FoldChange\tpvalue\tpadj",
+    "A\t30\t2\t0.001\t0.01", "B\t30\t-1\t0.01\t0.05",
+    "C\t30\t0.5\t0.0001\t0.002", "D\t30\t-3\t0.02\tNA"),
   file.path(data_dir, "deseq2", "DEG_Treated_vs_Control(ref).txt")
 )
 writeLines(
@@ -75,5 +77,33 @@ stopifnot(
   grepl("confirm_delete_rna_file", server_text, fixed = TRUE),
   grepl("This cannot be undone", server_text, fixed = TRUE)
 )
+
+# Exercise the real reactive and export with opposing color and label cutoffs.
+shiny::testServer(app_env$server, {
+  session$setInputs(main_tabs = "Plots", plot_subtab = "Volcano", plot_compare_col = "treatment",
+                    plot_treatment = "Treated", plot_control = "Control", volcano_p_col = "padj",
+                    volcano_p_cutoff = 0.05, volcano_lfc_cutoff = 1,
+                    volcano_label_mode = "top", volcano_label_p_cutoff = 0.002,
+                    volcano_label_lfc_cutoff = 0.5, volcano_max_labels = 1)
+  state <- volcano_plot_state()
+  stopifnot(identical(state$plot_df$status, c("Up", "Down", "Other")),
+            identical(state$plot_df$gene_label[state$label_rows], "C"))
+  session$setInputs(volcano_p_cutoff = 0, volcano_lfc_cutoff = 0, volcano_label_p_cutoff = 0.05, volcano_max_labels = 2)
+  state <- volcano_plot_state()
+  stopifnot(all(state$plot_df$status == "Other"), identical(state$plot_df$gene_label[state$label_rows], c("C", "A")))
+  session$setInputs(volcano_p_col = "pvalue", volcano_max_labels = 0)
+  stopifnot(nrow(volcano_plot_state()$plot_df) == 4, !length(volcano_plot_state()$label_rows))
+  session$setInputs(volcano_label_mode = "manual", volcano_label_genes = "D")
+  state <- volcano_plot_state()
+  stopifnot(identical(state$plot_df$gene_label[state$label_rows], "D"), nzchar(output$deg_volcano_plot$src))
+  session$setInputs(volcano_filename = "fixture_export.png", save_volcano_btn = 1L)
+  export_path <- file.path(app_env$deseq2_result_dir(plot_effective_label_mode()), "fixture_export.png")
+  stopifnot(file.exists(export_path), identical(readBin(export_path, "raw", 8), as.raw(c(137, 80, 78, 71, 13, 10, 26, 10))))
+  session$setInputs(volcano_p_cutoff = -0.1)
+  error <- tryCatch({ volcano_plot_state(); NULL }, validation = identity)
+  stopifnot(inherits(error, "validation"), grepl("color p-value", conditionMessage(error), fixed = TRUE))
+  session$setInputs(volcano_p_cutoff = 0.05, volcano_label_mode = "none")
+  stopifnot(!length(volcano_plot_state()$label_rows))
+})
 
 cat("Native completed RNA-seq comparison fixture passed.\n")

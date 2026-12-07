@@ -1630,7 +1630,7 @@ prepare_volcano_df <- function(df, p_col, p_cutoff, lfc_cutoff) {
     stringsAsFactors = FALSE
   )
   colored <- out$pvalue_metric <= p_cutoff & abs(out$log2FoldChange) >= lfc_cutoff
-  out$status <- rep("Not significant", nrow(out))
+  out$status <- rep("Other", nrow(out))
   out$status[colored & out$log2FoldChange > 0] <- "Up"
   out$status[colored & out$log2FoldChange < 0] <- "Down"
   out
@@ -1653,30 +1653,31 @@ draw_volcano_plot <- function(plot_df, label_rows, title, p_col, p_cutoff, lfc_c
   label_hits <- plot_df[label_rows, , drop = FALSE]
 
   if (requireNamespace("ggplot2", quietly = TRUE) && requireNamespace("ggrepel", quietly = TRUE)) {
-    plot_df$status <- factor(plot_df$status, levels = c("Down", "Not significant", "Up"))
-    label_hits$status <- factor(label_hits$status, levels = c("Down", "Not significant", "Up"))
-    threshold_y <- -log10(pmax(p_cutoff, .Machine$double.xmin))
+    plot_df$status <- factor(plot_df$status, levels = c("Down", "Other", "Up"))
+    label_hits$status <- factor(label_hits$status, levels = c("Down", "Other", "Up"))
     p <- ggplot2::ggplot(
       plot_df,
       ggplot2::aes(x = log2FoldChange, y = neg_log10_p, color = status)
     )
     p <- p + ggplot2::theme_classic(base_family = font_family)
     if (isTRUE(show_grid)) {
-      p <- p + ggplot2::theme(panel.grid.major = ggplot2::element_line(color = theme$grid, size = 0.25),
+      p <- p + ggplot2::theme(panel.grid.major = ggplot2::element_line(color = theme$grid, linewidth = 0.25),
                               panel.grid.minor = ggplot2::element_blank())
     } else {
       p <- p + ggplot2::theme(panel.grid = ggplot2::element_blank())
     }
     if (isTRUE(show_thresholds)) {
       p <- p +
-        ggplot2::geom_vline(xintercept = c(-lfc_cutoff, lfc_cutoff), color = "#7f8792", linetype = "dashed", size = 0.45) +
-        ggplot2::geom_hline(yintercept = threshold_y, color = "#7f8792", linetype = "dashed", size = 0.45)
+        ggplot2::geom_vline(xintercept = unique(c(-lfc_cutoff, lfc_cutoff)), color = "#7f8792", linetype = "dashed", linewidth = 0.45)
+      if (p_cutoff > 0) {
+        p <- p + ggplot2::geom_hline(yintercept = -log10(p_cutoff), color = "#7f8792", linetype = "dashed", linewidth = 0.45)
+      }
     }
     p <- p +
       ggplot2::geom_point(alpha = as.numeric(value_or(point_alpha, 0.72)), size = as.numeric(value_or(point_size, 2.5))) +
       ggplot2::scale_color_manual(
-        values = c("Down" = pal[["down"]], "Not significant" = pal[["nonsig"]], "Up" = pal[["up"]]),
-        breaks = c("Up", "Down", "Not significant")
+        values = c("Down" = pal[["down"]], "Other" = pal[["nonsig"]], "Up" = pal[["up"]]),
+        breaks = c("Up", "Down", "Other")
       ) +
       ggplot2::labs(
         title = title,
@@ -1736,7 +1737,7 @@ draw_volcano_plot <- function(plot_df, label_rows, title, p_col, p_cutoff, lfc_c
   if (isTRUE(show_grid)) abline(h = pretty(ylim), v = pretty(xlim), col = theme$grid, lwd = 0.8)
   if (isTRUE(show_thresholds)) {
     abline(v = c(-lfc_cutoff, lfc_cutoff), col = "#7f8792", lty = 2, lwd = 1.1)
-    abline(h = -log10(pmax(p_cutoff, .Machine$double.xmin)), col = "#7f8792", lty = 2, lwd = 1.1)
+    if (p_cutoff > 0) abline(h = -log10(p_cutoff), col = "#7f8792", lty = 2, lwd = 1.1)
   }
   cols <- rep(pal[["nonsig"]], nrow(plot_df))
   cols[plot_df$status == "Up"] <- pal[["up"]]
@@ -1746,7 +1747,7 @@ draw_volcano_plot <- function(plot_df, label_rows, title, p_col, p_cutoff, lfc_c
     text(label_hits$log2FoldChange, label_hits$neg_log10_p, labels = label_hits$gene_label,
          pos = 3, cex = as.numeric(value_or(label_size, 2.5)), col = pal[["selected"]], xpd = NA)
   }
-  legend("topright", legend = c("Up", "Down", "Not significant"),
+  legend("topright", legend = c("Up", "Down", "Other"),
          col = c(pal[["up"]], pal[["down"]], pal[["nonsig"]]), pch = 16, bty = "n", text.col = theme$fg, cex = 0.85)
 }
 
@@ -2225,7 +2226,11 @@ app_tabs <- list(
         tabsetPanel(
           id = "plot_subtab",
           tabPanel("PCA", plotOutput("pca_plot", height = "620px")),
-          tabPanel("Volcano", textInput("volcano_filename", "Filename", value = ""), actionButton("save_volcano_btn", "Save volcano plot"), plotOutput("deg_volcano_plot", height = "620px")),
+          tabPanel("Volcano",
+            div(class = "volcano-figure", plotOutput("deg_volcano_plot", height = "auto")),
+            div(class = "volcano-export",
+              textInput("volcano_filename", "PNG filename", value = "", placeholder = "Use comparison name"),
+              actionButton("save_volcano_btn", "Save volcano plot", icon = icon("save")))),
           tabPanel("Heatmap", textInput("heatmap_filename", "Filename", value = ""), actionButton("save_heatmap_btn", "Save heatmap"), plotOutput("deg_heatmap_plot", height = "700px"))
         )
       )
@@ -2785,6 +2790,24 @@ ui <- fluidPage(
         overflow-wrap: anywhere;
         min-width: 12ch;
       }
+      .volcano-control-group {
+        min-width: 0; padding: 12px; margin: 16px 0;
+        border: 1px solid #cddedb; border-radius: 10px; background: white;
+      }
+      .volcano-control-group legend {
+        width: auto; margin: 0; padding: 0 5px; border: 0;
+        color: #254a48; font-size: 15px; font-weight: 650;
+      }
+      .volcano-cutoffs { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(110px, 100%), 1fr)); gap: 0 10px; }
+      .volcano-control-group .form-group:last-child { margin-bottom: 0; }
+      .volcano-options { border-top: 1px solid #ccdbd8; padding: 10px 0; }
+      .volcano-options summary { cursor: pointer; font-weight: 650; }
+      .volcano-options[open] summary { margin-bottom: 12px; }
+      .volcano-figure { min-width: 0; padding: 8px; background: white; border: 1px solid #d2dfdd; border-radius: 12px; }
+      .volcano-figure .shiny-plot-output { min-height: 160px; }
+      .volcano-figure .shiny-plot-output img { display: block; max-width: 100%; height: auto; margin: auto; }
+      .volcano-export { display: flex; align-items: end; flex-wrap: wrap; gap: 10px; padding: 14px 0; }
+      .volcano-export .form-group { margin: 0; }
       .rna-file-actions summary { cursor: pointer; color: #215951; font-weight: 650; }
       .rna-file-actions[open] summary { margin-bottom: 6px; }
       .rna-file-actions .btn-xs { white-space: nowrap; margin: 2px 0; }
@@ -4264,7 +4287,7 @@ server <- function(input, output, session) {
       validate(need(valid_p(color_p), "Enter a color p-value from 0 to 1."),
                need(valid_lfc(color_lfc), "Enter a nonnegative color fold-change cutoff."))
       plot_df <- prepare_volcano_df(df, p_col, color_p, color_lfc)
-      validate(need(nrow(plot_df) > 0, "No usable log2FoldChange and p-value rows were found."))
+      validate(need(NROW(plot_df) > 0, "No usable log2FoldChange and p-value rows were found."))
       mode <- value_or(input$volcano_label_mode, "top")
       max_labels <- input$volcano_max_labels
       label_p <- input$volcano_label_p_cutoff
