@@ -1,238 +1,108 @@
-library("DESeq2")
-
-library(dplyr)
+library(DESeq2)
 library(ggplot2)
-#library(EnhancedVolcano)
 library(ggrepel)
 
-args = commandArgs(trailingOnly=TRUE)
-
+args <- commandArgs(trailingOnly = TRUE)
 outpath <- args[3]
-refcond <- args[4]
-compared <- args[5]
-redundant <- args[6]
+reference <- args[4]
+comparison <- args[5]
+counts_in <- read.delim(args[1], check.names = FALSE, row.names = NULL)
+if (ncol(counts_in) < 2L) counts_in <- read.table(args[1], header = TRUE, check.names = FALSE, row.names = NULL)
+ids <- trimws(as.character(counts_in[[1]]))
+counts_in <- counts_in[-1]
+if (anyNA(ids) || any(!nzchar(ids)) || anyDuplicated(names(counts_in))) stop("Gene identifiers and unique sample columns are required.")
+if (!all(vapply(counts_in, is.numeric, logical(1)))) stop("Supply raw integer counts for every sample.")
+mat <- as.matrix(counts_in)
+if (any(!is.finite(mat) | mat < 0 | mat != floor(mat))) stop("Counts must be finite, nonnegative integers.")
+mat <- rowsum(mat, ids, reorder = FALSE)
 
-#count <- read.delim(args[1],sep="",row.names = 1,check.names=FALSE)
-count <- read.delim(args[1],sep="",row.names = NULL,check.names=FALSE)
-modsum <- as.formula(paste(".~",colnames(count)[1],sep=""))
-count <- aggregate(modsum,count,sum)
-row.names(count) <- count[,1]
-count[,1] <- NULL
-
-design <- read.delim(args[2],header=T,sep="\t",row.names = 1,check.names=FALSE)
-# Design matrices are often prepared in spreadsheets. Treat leading/trailing
-# whitespace as formatting, rather than as a distinct treatment, batch, or
-# sample value. CodeSpringApp performs the same normalization when it writes
-# the DESeq2-specific design file; retaining it here also protects direct use.
-design[] <- lapply(design, function(x) {
-    if (is.factor(x) || is.character(x)) trimws(as.character(x)) else x
-})
-if (redundant %in% colnames(design)){
-    design <- design[,-match(redundant, colnames(design))]
+meta <- read.delim(args[2], colClasses = "character", check.names = FALSE)
+samples <- trimws(meta[[1]])
+if (anyNA(samples) || any(!nzchar(samples)) || anyDuplicated(samples)) stop("Sample names must be unique and nonempty.")
+missing <- setdiff(samples, colnames(mat))
+if (length(missing)) stop("Design samples missing from the count matrix: ", paste(missing, collapse = ", "))
+rownames(meta) <- samples
+meta <- meta[setdiff(names(meta)[-1], c("filename", args[6]))]
+meta[] <- lapply(meta, function(x) factor(trimws(x)))
+candidate <- names(meta)[vapply(meta, function(x) all(c(reference, comparison) %in% levels(x)), logical(1))]
+if (length(args) >= 8L) candidate <- intersect(args[8], candidate)
+if (length(candidate) != 1L || reference == comparison) stop("Specify two distinct conditions in one identifiable comparison column.")
+# Use syntactic model terms even when spreadsheet headers contain spaces.
+condition <- make.names(names(meta), unique = TRUE)[match(candidate[[1]], names(meta))]
+names(meta) <- make.names(names(meta), unique = TRUE)
+design_data <- droplevels(meta[meta[[condition]] %in% c(comparison, reference), , drop = FALSE])
+if (anyNA(design_data) || any(vapply(design_data, function(x) "" %in% levels(x), logical(1)))) stop("Model variables contain missing values.")
+if (any(table(design_data[[condition]]) < 2L)) stop("Include at least two independent biological samples per condition.")
+design_data[[condition]] <- relevel(design_data[[condition]], ref = reference)
+varying <- vapply(design_data, nlevels, integer(1)) > 1L
+model <- reformulate(names(design_data)[varying])
+mm <- model.matrix(model, design_data)
+if (qr(mm)$rank != ncol(mm) || nrow(mm) <= ncol(mm)) stop("The selected model is confounded or has no residual degrees of freedom. Review the design variables.")
+make_dds <- function(metadata, formula) {
+  x <- mat[, rownames(metadata), drop = FALSE]
+  if (any(colSums(x) == 0)) stop("One or more samples have zero total counts.")
+  keep <- rowSums(x) >= 10
+  if (sum(keep) < 2L) stop("Fewer than two genes pass the total count filter (10).")
+  DESeqDataSetFromMatrix(x[keep, , drop = FALSE], metadata, formula)
 }
+dds <- DESeq(make_dds(design_data, model))
+coef_name <- make.names(paste(condition, comparison, "vs", reference, sep = "_"))
+res <- results(dds, contrast = c(condition, comparison, reference), alpha = 0.05)
+shrunk <- lfcShrink(dds, coef = coef_name, type = "apeglm")
+tab <- as.data.frame(res)
+tab$MLE_log2FoldChange <- res$log2FoldChange
+tab$MLE_lfcSE <- res$lfcSE
+tab$log2FoldChange <- shrunk$log2FoldChange
+tab$lfcSE <- shrunk$lfcSE
+tab <- tab[order(tab$padj, tab$pvalue, na.last = TRUE), , drop = FALSE]
+suffix <- paste0(comparison, "_vs_", reference, "(ref)")
+output <- function(prefix, ext) file.path(outpath, paste0(prefix, "_", suffix, ext))
 
-design_all <- design
-if (ncol(design_all) > 1) {
-    design_all <- design_all[1:(ncol(design_all)-1)]
-}
-overlap_all <- intersect(row.names(design_all), colnames(count))
-count_all <- count[, overlap_all, drop=FALSE]
-design_all_header <- colnames(design_all)
-design_all <- as.data.frame(design_all[overlap_all,,drop=FALSE])
-row.names(design_all) <- overlap_all
-colnames(design_all) <- design_all_header
-for (i in 1:length(colnames(design_all))){
-    design_all[,i] <- factor(design_all[,i])
-}
-
-if (ncol(count_all) >= 2 && nrow(design_all) >= 2 && length(colnames(design_all)) >= 1) {
-    for (i in 1:length(colnames(design_all))){
-      if (i == 1){
-        model_all <- paste("~",colnames(design_all)[i])
-      } else {
-        model_all <- paste(model_all,"+",colnames(design_all)[i])
-      }
-    }
-    dds_all <- DESeqDataSetFromMatrix(countData = count_all, colData = design_all, design = as.formula(model_all))
-    keep_all <- rowSums(counts(dds_all)) >= 10
-    dds_all <- dds_all[keep_all,]
-    if (nrow(dds_all) >= 2) {
-        vsdata_all <- vst(dds_all, blind=FALSE)
-        for (i in 1:length(colnames(design_all))){
-            group_col <- colnames(design_all)[i]
-            png(paste(outpath,'/pca_all_samples_',group_col,'.png',sep=""),units="in", width=6.8, height=5.8, res=300,type="cairo")
-            pca_data <- plotPCA(vsdata_all, intgroup=group_col, returnData=TRUE)
-            percent_var <- round(100 * attr(pca_data, "percentVar"))
-            pca_data$sample <- rownames(pca_data)
-            pca <- ggplot(pca_data, aes(x = PC1, y = PC2, color = .data[[group_col]])) +
-              geom_point(size = 3.4, alpha = 0.92) +
-              geom_text_repel(aes(label = sample), color = "black", size = 3.0,
-                              box.padding = 0.45, point.padding = 0.35,
-                              segment.color = "grey45", segment.size = 0.3,
-                              max.overlaps = Inf, seed = 8) +
-              labs(
-                title = "PCA: all samples",
-                subtitle = paste("Colored by", group_col),
-                x = paste0("PC1: ", percent_var[1], "% variance"),
-                y = paste0("PC2: ", percent_var[2], "% variance"),
-                color = group_col
-              ) +
-              coord_fixed() +
-              theme_classic(base_size = 12) +
-              theme(
-                plot.title = element_text(face = "bold", size = 15),
-                plot.subtitle = element_text(size = 11, color = "grey35"),
-                axis.title = element_text(face = "bold"),
-                legend.position = "right",
-                legend.title = element_text(face = "bold"),
-                panel.border = element_rect(color = "grey25", fill = NA, size = 0.5)
-              )
-            print(pca)
-            dev.off()
-        }
-    }
-}
-
-design <- design[1:(ncol(design)-1)]
-comparison_candidates <- colnames(design)[vapply(
-    design,
-    function(column) all(c(refcond, compared) %in% as.character(column)),
-    logical(1)
-)]
-if (length(comparison_candidates) != 1) {
-    stop(
-        "Could not uniquely identify the comparison column containing both '",
-        refcond, "' and '", compared, "'. Candidates: ",
-        paste(comparison_candidates, collapse = ", ")
-    )
-}
-pheno_col <- comparison_candidates[[1]]
-design <- design[as.character(design[[pheno_col]]) %in% c(refcond, compared), , drop=FALSE]
-
-overlap<-intersect(row.names(design),colnames(count))
-
-count <- count[,overlap]
-design_header<-colnames(design)
-design <- as.data.frame(design[overlap,])
-row.names(design)<-overlap
-colnames(design)<-design_header
-
-for (i in 1:length(colnames(design))){
-    design[,i] <-factor(design[,i])
-}
-
-for (i in 1:length(colnames(design))){
-  if (i == 1){
-    model <- paste("~",colnames(design)[i])
-  } else {
-    model <- paste(model,"+",colnames(design)[i])
+# VST uses the full dispersion trend and also works with fewer than 1000 genes.
+write_pca <- function(dataset, columns, prefix, suffix = "") {
+  transformed <- varianceStabilizingTransformation(dataset, blind = FALSE)
+  for (col in columns) {
+    coords <- plotPCA(transformed, intgroup = col, returnData = TRUE)
+    variance <- 100 * attr(coords, "percentVar")
+    fig <- ggplot(coords, aes(PC1, PC2, colour = .data[[col]])) +
+      geom_point(size = 3) +
+      geom_text_repel(aes(label = name), colour = "#334155", size = 3, seed = 8) +
+      scale_colour_viridis_d(end = .85) + coord_equal() +
+      labs(title = "Sample variation", subtitle = sprintf("%d samples · variance-stabilized counts", nrow(coords)),
+           x = sprintf("PC1 (%.1f%%)", variance[1]), y = sprintf("PC2 (%.1f%%)", variance[2]), colour = col) +
+      theme_minimal(base_size = 12) + theme(panel.grid.minor = element_blank(), legend.position = "bottom")
+    ggsave(file.path(outpath, paste0(prefix, col, suffix, ".png")), fig, width = 7, height = 5.5, dpi = 300)
   }
 }
-
-formula <- as.formula(model)
-
-dds <- DESeqDataSetFromMatrix(countData = count,colData = design,design = formula)
-
-keep <- rowSums(counts(dds)) >= 10
-dds <- dds[keep,]
-
-### PCA Plot #####
-vsdata <- vst(dds, blind=FALSE)
-for (i in 1:length(colnames(design))){
-
-png(paste(outpath,'/pca_',colnames(design)[i],'_',compared,"_vs_",refcond,'(ref).png',sep=""),units="in", width=6.2, height=5.6, res=300,type="cairo")
-pca_data <- plotPCA(vsdata, intgroup=colnames(design)[i], returnData=TRUE)
-percent_var <- round(100 * attr(pca_data, "percentVar"))
-group_col <- colnames(design)[i]
-pca_data$sample <- rownames(pca_data)
-
-pca <- ggplot(pca_data, aes(x = PC1, y = PC2, color = .data[[group_col]])) +
-  geom_point(size = 3.2, alpha = 0.92) +
-  geom_text_repel(aes(label = sample), color = "black", size = 3.0,
-                  box.padding = 0.45, point.padding = 0.35,
-                  segment.color = "grey45", segment.size = 0.3,
-                  max.overlaps = Inf, seed = 8) +
-  labs(
-    title = paste("PCA:", compared, "vs", refcond),
-    subtitle = paste("Colored by", group_col),
-    x = paste0("PC1: ", percent_var[1], "% variance"),
-    y = paste0("PC2: ", percent_var[2], "% variance"),
-    color = group_col
-  ) +
-  coord_fixed() +
-  theme_classic(base_size = 12) +
-  theme(
-    plot.title = element_text(face = "bold", size = 15),
-    plot.subtitle = element_text(size = 11, color = "grey35"),
-    axis.title = element_text(face = "bold"),
-    legend.position = "right",
-    legend.title = element_text(face = "bold"),
-    panel.border = element_rect(color = "grey25", fill = NA, size = 0.5)
-  )
-print(pca)
-dev.off()
-
+write_pca(dds, names(design_data)[varying], "pca_", paste0("_", suffix))
+if (identical(rownames(meta), rownames(design_data))) {
+  for (col in names(design_data)[varying]) {
+    file.copy(file.path(outpath, paste0("pca_", col, "_", suffix, ".png")),
+              file.path(outpath, paste0("pca_all_samples_", col, ".png")), overwrite = TRUE)
+  }
+} else {
+  write_pca(make_dds(meta, ~1), names(meta)[vapply(meta, nlevels, integer(1)) > 1L], "pca_all_samples_")
 }
-##################
+norm <- as.data.frame(counts(dds, normalized = TRUE), check.names = FALSE)
+write.table(data.frame(DESCRIPTION = "na", norm, check.names = FALSE), output("normalized_counts", ".txt"), sep = "\t", quote = FALSE, col.names = NA)
 
-dds@colData@listData[[pheno_col]] <- relevel(dds@colData@listData[[pheno_col]], ref = refcond)
-
-dds <- DESeq(dds)
-
-normalized_counts<-as.data.frame(counts(dds, normalized=TRUE))
-normalized_counts$DESCRIPTION <- 'na'
-normalized_counts<-normalized_counts[,c(ncol(normalized_counts),1:ncol(normalized_counts)-1)]
-
-#write.table(normalized_counts, file=paste(outpath,"/normalized_counts.txt",sep=""), sep="\t", quote=F, col.names=NA)
-write.table(normalized_counts, file=paste(outpath,"/normalized_counts_",compared,"_vs_",refcond,"(ref).txt",sep=""), sep="\t", quote=F, col.names=NA)
-
-resultsNames(dds)
-
-res <- results(dds,name=paste(pheno_col,compared,"vs",refcond,sep="_"))
-resLFC <- lfcShrink(dds, coef=paste(pheno_col,compared,"vs",refcond,sep="_"), type="apeglm")
-
-### Volcano Plot (enhanced) ###
-png(paste(outpath,'/volcano_',compared,"_vs_",refcond,'(ref).png',sep=""),units="in", width=7, height=5, res=300, ,type="cairo")
-
-##EnhancedVolcano(resLFC,
-##                lab = rownames(resLFC),
-##                x = 'log2FoldChange',
-##                y = 'pvalue',
-##                pCutoff = 1e-4,
-##                FCcutoff = 1,
-##                pointSize = 2.0,
-##                labSize = 3.0)
-
-resLFC_data<-data.frame(resLFC)
-resLFC_data$diffexpressed <- "NO"
-resLFC_data$diffexpressed[resLFC_data$log2FoldChange > 0 & resLFC_data$padj < 0.05] <- "UP"
-resLFC_data$diffexpressed[resLFC_data$log2FoldChange < 0 & resLFC_data$padj < 0.05] <- "DOWN"
-resLFC_data$delabel <- NA
-resLFC_data <- resLFC_data[order(resLFC_data$padj),]
-resLFC_data$delabel[1:50]<-rownames(resLFC_data)[1:50]
-
-ggplot(data = resLFC_data, aes(x = log2FoldChange, y = -log10(pvalue),col = diffexpressed,label=delabel))+geom_vline(xintercept = c(-1, 1), col = "red", linetype = 'dashed') +
-  geom_hline(yintercept = -log10(0.0001), col = "red", linetype = 'dashed') + geom_point(size=0.5)+
-  scale_color_manual(values = c("darkblue", "grey", "darkred"),
-                     labels = c("Downregulated", "Not significant", "Upregulated"))+
-  geom_text_repel(max.overlaps = Inf,color="black",size=1)
-
+points <- tab[is.finite(tab$padj) & is.finite(tab$log2FoldChange), , drop = FALSE]
+points$group <- ifelse(points$padj < .05 & abs(points$log2FoldChange) >= 1,
+                       ifelse(points$log2FoldChange > 0, "Up", "Down"), "Other")
+points$score <- -log10(pmax(points$padj, .Machine$double.xmin))
+labels <- head(points[points$group != "Other", , drop = FALSE], 10)
+volcano <- ggplot(points, aes(log2FoldChange, score)) +
+  geom_hline(yintercept = -log10(.05), colour = "grey60", linetype = 2) +
+  geom_vline(xintercept = c(-1, 1), colour = "grey60", linetype = 2) +
+  geom_point(aes(colour = group), alpha = .7, size = 1.3) +
+  geom_text_repel(data = labels, aes(label = rownames(labels)), size = 3, seed = 8) +
+  scale_colour_manual(values = c(Down = "#21669a", Up = "#b74924", Other = "#acb6bc")) +
+  labs(title = paste(comparison, "vs", reference), subtitle = "Adjusted P < 0.05 and absolute log2 fold change ≥ 1",
+       x = "Shrunken log2 fold change", y = "−log10 adjusted P", colour = NULL) +
+  theme_minimal(base_size = 12) + theme(legend.position = "bottom", panel.grid.minor = element_blank())
+ggsave(output("volcano", ".png"), volcano, width = 7, height = 5, dpi = 300)
+png(output("MAplot", ".png"), units = "in", width = 6, height = 5, res = 300)
+plotMA(shrunk, alpha = .05)
 dev.off()
-###########
-
-######## MA Plot ###########
-png(paste(outpath,'/MAplot_',compared,"_vs_",refcond,'(ref).png',sep=""),units="in", width=5, height=5, res=300,type="cairo")
-plotMA(resLFC, ylim=c(-2,2))
-dev.off()
-############################
-
-resOrdered <- resLFC[order(resLFC$pvalue),]
-summary(resOrdered)
-
-resOrdered <- as.data.frame(resOrdered)
-resOrdered <- na.omit(resOrdered)
-
-res_sig <- resOrdered[resOrdered$padj<0.05,]
-
-write.table(res_sig,file=paste(outpath,"/DEG_fdr0.05_",compared,"_vs_",refcond,"(ref).txt",sep=""),sep="\t",quote=F) 
-write.table(resOrdered,file=paste(outpath,"/DEG_",compared,"_vs_",refcond,"(ref).txt",sep=""),sep="\t",quote=F)
+write.table(tab[!is.na(tab$padj) & tab$padj < .05, , drop = FALSE], output("DEG_fdr0.05", ".txt"), sep = "\t", quote = FALSE, col.names = NA)
+write.table(tab, output("DEG", ".txt"), sep = "\t", quote = FALSE, col.names = NA)

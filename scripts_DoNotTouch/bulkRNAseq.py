@@ -2546,6 +2546,32 @@ def gseapy_PrepDirect():
 
     return geneset,genome,feature,_with_slash(inpath_design),_with_slash(outpath),outpath_pathway,refcond,compared
 
+def gseapy_wald_pathways(geneset, genome, feature, deseq_dir, output_dir, reference, comparison):
+    """Use the signed Wald test from the fitted contrast, including its covariates."""
+    stem = comparison + "_vs_" + reference + "(ref).txt"
+    results = pd.read_table(os.path.join(deseq_dir, "DEG_" + stem), index_col=0)
+    if "stat" not in results or "pvalue" not in results:
+        raise ValueError("Re-run DESeq2 for this comparison to produce signed Wald statistics.")
+    scores = pd.to_numeric(results["stat"], errors="coerce")
+    tested = scores.notna() & scores.abs().lt(float("inf")) & results["pvalue"].notna()
+    ranks = scores[tested].to_frame("Wald")
+    mapped = _prepare_gseapy_expression(ranks, genome, feature, output_dir)
+    ranks = mapped[["GENE", "Wald"]].dropna().sort_values(["Wald", "GENE"], ascending=[False, True])
+    if len(ranks) < 15 or ranks.Wald.nunique() < 2:
+        raise ValueError("Too few mapped genes or distinct Wald statistics for preranked GSEA.")
+    library = _load_gsea_gene_sets(geneset, output_dir)
+    run = gp.prerank(rnk=ranks, gene_sets=library, outdir=output_dir, min_size=15,
+                     max_size=500, permutation_num=1000, threads=4, seed=8, ascending=False)
+    pathways = run.res2d.copy()
+    for column in ["FDR q-val", "NES", "NOM p-val"]:
+        pathways[column] = pd.to_numeric(pathways[column], errors="raise")
+    pathways = pathways.sort_values(["FDR q-val", "Term"])
+    pathways["Ranking"] = "DESeq2 Wald statistic"
+    dest = os.path.join(output_dir, "report.gseapy." + _safe_gsea_name(geneset) + ".csv")
+    pathways.to_csv(dest, index=False)
+    return pathways
+
+
 def gseapy_RunPathway(geneset,genome,feature,inpath_design,outpath,outpath_pathway,refcond,compared):
     
     global project_name
@@ -2595,6 +2621,25 @@ def gseapy_RunPathway(geneset,genome,feature,inpath_design,outpath,outpath_pathw
     return gs,gs_res,pathways,terms,project_name
 
 def gseapy_DotPlot(outpath_pathway,pathways,geneset):
+    if "Ranking" in pathways.columns:
+        # Keep the historical artifact name used by the RNA results explorer.
+        import textwrap
+        featured = pathways.nsmallest(10, "FDR q-val").sort_values("NES")
+        labels = [textwrap.fill(str(term).replace("_", " "), 44) for term in featured.Term]
+        fig, ax = plt.subplots(figsize=(8, 2 + .65 * len(featured)))
+        ax.barh(range(len(featured)), featured.NES,
+                color=["#b74924" if score > 0 else "#21669a" for score in featured.NES])
+        ax.set_yticks(range(len(featured)))
+        ax.set_yticklabels(labels)
+        ax.axvline(0, color="#475569", linewidth=.8)
+        ax.set_xlabel("Normalized enrichment score (NES)")
+        ax.set_title(_safe_gsea_name(geneset).replace("_", " "), loc="left")
+        for spine in ["top", "right", "left"]:
+            ax.spines[spine].set_visible(False)
+        fig.tight_layout()
+        fig.savefig(os.path.join(outpath_pathway, "DotPlot_Top10." + _safe_gsea_name(geneset) + ".png"), dpi=200)
+        plt.close(fig)
+        return ax
     
     # to save your figure, make sure that ``ofname`` is not None
     dot = dotplot(pathways,

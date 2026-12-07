@@ -247,9 +247,6 @@ if (is.null(design_df)) {
 if (ncol(design_df) > 0 && !("sample" %in% colnames(design_df))) {
   colnames(design_df)[1] <- "sample"
 }
-if (ncol(design_df) > 1 && !("filename" %in% colnames(design_df))) {
-  colnames(design_df)[ncol(design_df)] <- "filename"
-}
 if (!("sample" %in% colnames(design_df))) {
   design_df$sample <- character(0)
 }
@@ -451,7 +448,7 @@ rna_file_sample_label <- function(path, sample_ids = character(0)) {
 }
 
 rna_result_file_catalog <- function(root = data_dir, sample_ids = character(0)) {
-  empty <- data.frame(Tool = character(0), Sample = character(0), File = character(0), Size = character(0), Modified = character(0), `Absolute path` = character(0), `Copy path` = character(0), stringsAsFactors = FALSE, check.names = FALSE)
+  empty <- data.frame(Tool = character(0), Sample = character(0), File = character(0), Size = character(0), Modified = character(0), Bytes = numeric(0), `Absolute path` = character(0), `Copy path` = character(0), stringsAsFactors = FALSE, check.names = FALSE)
   if (!dir.exists(root)) return(empty)
   paths <- list.files(root, recursive = TRUE, full.names = TRUE, all.files = FALSE)
   paths <- paths[file.exists(paths) & !dir.exists(paths)]
@@ -467,6 +464,7 @@ rna_result_file_catalog <- function(root = data_dir, sample_ids = character(0)) 
     File = basename(absolute),
     Size = vapply(info$size, human_bytes, character(1)),
     Modified = format(info$mtime, "%Y-%m-%d %H:%M"),
+    Bytes = info$size,
     `Absolute path` = absolute,
     `Copy path` = vapply(absolute, function(path) {
       sprintf(
@@ -878,7 +876,7 @@ simple_dt <- function(df, page_length = 50, scroll_y = "520px", dom = "lfrtip", 
       paging = TRUE,
       pagingType = "full_numbers",
       dom = dom,
-      deferRender = FALSE,
+      deferRender = TRUE,
       processing = FALSE,
       searchDelay = 350,
       autoWidth = FALSE,
@@ -1118,21 +1116,21 @@ format_gsea_table <- function(df) {
   out
 }
 
-pathway_pdf_relpath <- function(treatment_value, control_value, pathway_name, heatmap = FALSE) {
-  stems <- unique(c(pathway_name, sanitize_filename(pathway_name)))
-  suffix <- if (heatmap) ".heatmap.pdf" else ".pdf"
+pathway_pdf_relpath <- function(treatment_value, control_value, collection, pathway_name, heatmap = FALSE) {
   comp_dir <- gseapy_comparison_dir(treatment_value, control_value)
-  if (is.null(comp_dir) || !dir.exists(comp_dir)) return(NULL)
-  root <- normalizePath(gseapy_dir, winslash = "/", mustWork = FALSE)
-  for (stem in stems[nzchar(stems)]) {
-    hits <- list.files(comp_dir, pattern = paste0("^", stem, suffix, "$"), recursive = TRUE, full.names = TRUE)
-    if (length(hits)) {
-      full <- normalizePath(hits[1], winslash = "/", mustWork = FALSE)
-      rel <- if (startsWith(full, paste0(root, "/"))) substring(full, nchar(root) + 2) else basename(full)
-      return(file.path("gseapy_results", rel))
-    }
+  report <- gseapy_report_path(comp_dir, collection)
+  if (is.null(report)) return(NULL)
+  folder <- dirname(report)
+  files <- list.files(folder, pattern = "\\.pdf$", recursive = TRUE, full.names = TRUE)
+  if (identical(folder, comp_dir)) {
+    # Older reports store plots directly in the comparison or its GSEA tool folder.
+    files <- files[dirname(files) %in% c(folder, file.path(folder, c("gsea", "prerank")))]
   }
-  NULL
+  suffix <- if (heatmap) ".heatmap.pdf" else ".pdf"
+  expected <- paste0(unique(c(pathway_name, sanitize_filename(pathway_name))), suffix)
+  hits <- files[basename(files) %in% expected]
+  if (!length(hits)) return(NULL)
+  file.path("gseapy_results", substring(hits[1], nchar(gseapy_dir) + 2L))
 }
 
 
@@ -1369,14 +1367,6 @@ read_normalized_counts <- function(path) {
   df[order(df$gene_label), , drop = FALSE]
 }
 
-first_normalized_counts_path <- function(label_mode = "gene_id") {
-  search_dir <- deseq2_result_dir(label_mode)
-  files <- if (dir.exists(search_dir)) {
-    list.files(search_dir, pattern = "^normalized_counts_.*\\.txt$", full.names = TRUE)
-  } else character(0)
-  first_or_null(sort(files))
-}
-
 normalized_counts_gene_name_path <- function(treatment_value, control_value) {
   normalized_counts_path(treatment_value, control_value, "gene_name")
 }
@@ -1436,7 +1426,7 @@ expression_matrix_from_df <- function(df, sample_ids = samples) {
   mat
 }
 
-draw_pca_plot <- function(mat, metadata, color_col, include_values = character(0), label_samples = TRUE) {
+draw_pca_plot <- function(mat, metadata, color_col, include_values = character(0), label_samples = TRUE, top_features = 500L) {
   validate(need(!is.null(mat) && ncol(mat) >= 2 && nrow(mat) >= 2, "PCA needs at least two samples and two variable genes/transcripts."))
   metadata <- metadata[match(colnames(mat), metadata$sample), , drop = FALSE]
   keep <- !is.na(metadata$sample) & nzchar(metadata$sample)
@@ -1455,6 +1445,12 @@ draw_pca_plot <- function(mat, metadata, color_col, include_values = character(0
   metadata <- metadata[keep, , drop = FALSE]
   validate(need(ncol(mat) >= 2, "Select at least two samples for PCA."))
   log_mat <- log2(mat + 1)
+  variance <- apply(log_mat, 1, stats::var)
+  variable <- which(is.finite(variance) & variance > 0)
+  validate(need(length(variable) >= 2L, "The selected samples need at least two variable features."))
+  ranked <- variable[order(-variance[variable], rownames(log_mat)[variable])]
+  if (top_features > 0L) ranked <- head(ranked, top_features)
+  log_mat <- log_mat[ranked, , drop = FALSE]
   pca <- stats::prcomp(t(log_mat), center = TRUE, scale. = FALSE)
   var_pct <- round(100 * (pca$sdev^2 / sum(pca$sdev^2)), 1)
   plot_df <- data.frame(
@@ -1464,11 +1460,14 @@ draw_pca_plot <- function(mat, metadata, color_col, include_values = character(0
     color_group = factor(color_values),
     stringsAsFactors = FALSE
   )
-  title <- "PCA of all selected samples"
-  subtitle <- paste("Colored by", color_col)
+  title <- "Sample variation"
+  subtitle <- sprintf("%d samples · %s variable features · log2(normalized counts + 1)",
+                      ncol(log_mat), format(nrow(log_mat), big.mark = ","))
   if (requireNamespace("ggplot2", quietly = TRUE)) {
     p <- ggplot2::ggplot(plot_df, ggplot2::aes(PC1, PC2, color = color_group)) +
-      ggplot2::geom_point(size = 4.2, alpha = 0.9) +
+      ggplot2::geom_point(size = 3.8, alpha = 0.9) +
+      ggplot2::scale_color_viridis_d(begin = .12, end = .82) +
+      ggplot2::coord_equal() +
       ggplot2::labs(
         title = title,
         subtitle = subtitle,
@@ -1622,7 +1621,7 @@ prepare_volcano_df <- function(df, p_col, p_cutoff, lfc_cutoff) {
   pvals <- suppressWarnings(as.numeric(df[[p_col]]))
   lfc <- suppressWarnings(as.numeric(df$log2FoldChange))
   genes <- as.character(df$gene_label)
-  keep <- !is.na(genes) & nzchar(genes) & !is.na(pvals) & !is.na(lfc)
+  keep <- is.finite(pvals) & pvals >= 0 & pvals <= 1 & is.finite(lfc)
   out <- data.frame(
     gene_label = genes[keep],
     log2FoldChange = lfc[keep],
@@ -1630,32 +1629,28 @@ prepare_volcano_df <- function(df, p_col, p_cutoff, lfc_cutoff) {
     neg_log10_p = -log10(pmax(pvals[keep], .Machine$double.xmin)),
     stringsAsFactors = FALSE
   )
-  out$status <- "Not significant"
-  out$status[out$pvalue_metric <= p_cutoff & out$log2FoldChange >= lfc_cutoff] <- "Up"
-  out$status[out$pvalue_metric <= p_cutoff & out$log2FoldChange <= -lfc_cutoff] <- "Down"
+  colored <- out$pvalue_metric <= p_cutoff & abs(out$log2FoldChange) >= lfc_cutoff
+  out$status <- rep("Not significant", nrow(out))
+  out$status[colored & out$log2FoldChange > 0] <- "Up"
+  out$status[colored & out$log2FoldChange < 0] <- "Down"
   out
 }
 
-volcano_label_genes <- function(plot_df, mode, manual_genes, max_labels) {
-  if (is.null(plot_df) || !nrow(plot_df)) return(character(0))
-  mode <- value_or(mode, "top")
-  max_labels <- max(0, as.integer(value_or(max_labels, 20)))
-  if (identical(mode, "none") || max_labels == 0) return(character(0))
-  if (identical(mode, "manual")) {
-    return(intersect(value_or(manual_genes, character(0)), plot_df$gene_label))
-  }
-  sig <- plot_df[plot_df$status %in% c("Up", "Down"), , drop = FALSE]
-  if (!nrow(sig)) return(character(0))
-  sig <- sig[order(-sig$neg_log10_p, -abs(sig$log2FoldChange)), , drop = FALSE]
-  head(sig$gene_label, max_labels)
+volcano_label_rows <- function(plot_df, mode, manual_genes, max_labels, p_cutoff, lfc_cutoff) {
+  named <- !is.na(plot_df$gene_label) & nzchar(plot_df$gene_label)
+  if (identical(mode, "none")) return(integer())
+  if (identical(mode, "manual")) return(which(named & plot_df$gene_label %in% manual_genes))
+  eligible <- which(named & plot_df$pvalue_metric <= p_cutoff & abs(plot_df$log2FoldChange) >= lfc_cutoff)
+  ranked <- eligible[order(plot_df$pvalue_metric[eligible], -abs(plot_df$log2FoldChange[eligible]), plot_df$gene_label[eligible])]
+  head(ranked, max_labels)
 }
 
-draw_volcano_plot <- function(plot_df, labels, title, subtitle, p_cutoff, lfc_cutoff, style, palette_style,
+draw_volcano_plot <- function(plot_df, label_rows, title, p_col, p_cutoff, lfc_cutoff, style, palette_style,
                               point_size, point_alpha, label_size, show_thresholds, show_grid, font_family) {
   validate(need(!is.null(plot_df) && nrow(plot_df) > 0, "No differential expression rows are available for this volcano plot."))
   pal <- volcano_palette_colors(palette_style)
   theme <- volcano_theme_options(style)
-  label_hits <- plot_df[plot_df$gene_label %in% labels, , drop = FALSE]
+  label_hits <- plot_df[label_rows, , drop = FALSE]
 
   if (requireNamespace("ggplot2", quietly = TRUE) && requireNamespace("ggrepel", quietly = TRUE)) {
     plot_df$status <- factor(plot_df$status, levels = c("Down", "Not significant", "Up"))
@@ -1665,6 +1660,7 @@ draw_volcano_plot <- function(plot_df, labels, title, subtitle, p_cutoff, lfc_cu
       plot_df,
       ggplot2::aes(x = log2FoldChange, y = neg_log10_p, color = status)
     )
+    p <- p + ggplot2::theme_classic(base_family = font_family)
     if (isTRUE(show_grid)) {
       p <- p + ggplot2::theme(panel.grid.major = ggplot2::element_line(color = theme$grid, size = 0.25),
                               panel.grid.minor = ggplot2::element_blank())
@@ -1685,10 +1681,9 @@ draw_volcano_plot <- function(plot_df, labels, title, subtitle, p_cutoff, lfc_cu
       ggplot2::labs(
         title = title,
         x = "log2 fold change",
-        y = paste0("-log10(", subtitle, ")"),
+        y = paste0("-log10(", p_col, ")"),
         color = NULL
       ) +
-      ggplot2::theme_classic(base_family = font_family) +
       ggplot2::theme(
         plot.background = ggplot2::element_rect(fill = theme$bg, color = NA),
         panel.background = ggplot2::element_rect(fill = theme$bg, color = NA),
@@ -1737,7 +1732,7 @@ draw_volcano_plot <- function(plot_df, labels, title, subtitle, p_cutoff, lfc_cu
   ylim <- c(0, ylim[2] + ypad)
 
   plot(x, y, type = "n", xlim = xlim, ylim = ylim, xlab = "log2 fold change",
-       ylab = paste0("-log10(", subtitle, ")"), main = title, cex.main = 1.15, font.main = 2, bty = "l")
+       ylab = paste0("-log10(", p_col, ")"), main = title, cex.main = 1.15, font.main = 2, bty = "l")
   if (isTRUE(show_grid)) abline(h = pretty(ylim), v = pretty(xlim), col = theme$grid, lwd = 0.8)
   if (isTRUE(show_thresholds)) {
     abline(v = c(-lfc_cutoff, lfc_cutoff), col = "#7f8792", lty = 2, lwd = 1.1)
@@ -1850,8 +1845,13 @@ counts_subtabs <- list(
       ),
       mainPanel(
         uiOutput("featurecounts_status_ui"),
-        table_widget("gene_search_table"),
-        download_table_button("download_raw_counts_table", "Download raw counts table")
+        tabsetPanel(
+          tabPanel("Gene matrix", table_widget("gene_search_table"),
+                   download_table_button("download_raw_counts_table", "Download raw counts table")),
+          tabPanel("Sample totals", tags$p(class = "tiny-note", "Library totals and detected features are calculated from the original raw count matrix."),
+                   table_widget("rna_library_table"),
+                   download_table_button("download_rna_library_totals", "Download sample totals"))
+        )
       )
     )
   )
@@ -1972,6 +1972,7 @@ rna_files_tab <- tabPanel(
   sidebarLayout(
     sidebarPanel(
       width = 3,
+      selectInput("rna_file_kind", "File type", choices = c("All types", "Tables", "Figures", "Reports", "Other"), selectize = FALSE),
       selectInput("rna_file_tool", "Tool", choices = c("All tools" = "all", stats::setNames(sort(unique(rna_result_files$Tool)), sort(unique(rna_result_files$Tool)))), selected = "all", selectize = FALSE),
       uiOutput("rna_file_sample_ui"),
       downloadButton("download_rna_file_catalog", "Download file catalog"),
@@ -2066,61 +2067,75 @@ app_tabs <- list(
             choices = c("None" = "__none__", setNames(comparison_columns, comparison_columns)),
             selected = if ("treatment" %in% comparison_columns) "treatment" else "__none__", selectize = FALSE),
           uiOutput("pca_include_values_ui"),
+          uiOutput("pca_source_ui"),
+          selectInput("pca_features", "Features ranked by variance", choices = c("Top 500" = 500, "Top 1,000" = 1000, "All variable features" = 0), selectize = FALSE),
           checkboxInput("pca_label_samples", "Label samples", value = TRUE),
           numericInput("pca_plot_width", "Display width (px)", value = 800, min = 400, max = 2400, step = 50),
           numericInput("pca_plot_height", "Display height (px)", value = 600, min = 300, max = 2400, step = 50)
         ),
         conditionalPanel(
           "input.plot_subtab == 'Volcano'",
-          selectInput("volcano_p_col", "P-value column", choices = c("padj", "pvalue"), selected = "padj", selectize = FALSE),
-          numericInput("volcano_p_cutoff", "P-value cutoff", value = 0.05, min = 0, max = 1, step = 0.001),
-          numericInput("volcano_lfc_cutoff", "Absolute log2FC cutoff", value = 1, min = 0, step = 0.1),
-          selectInput(
-            "volcano_style",
-            "Volcano style",
-            choices = c("Clean publication" = "publication", "Minimal" = "minimal", "Dark" = "dark", "Colorblind" = "colorblind", "Soft" = "soft"),
-            selected = "publication", selectize = FALSE),
-          selectInput(
-            "volcano_palette",
-            "Volcano colors",
-            choices = c("Publication" = "publication", "Minimal" = "minimal", "Dark" = "dark", "Colorblind" = "colorblind", "Soft" = "soft"),
-            selected = "publication", selectize = FALSE),
-          selectInput(
-            "volcano_label_mode",
-            "Gene labels",
-            choices = c("Top significant genes" = "top", "Select genes manually" = "manual", "No labels" = "none"),
-            selected = "top", selectize = FALSE),
-          conditionalPanel(
-            "input.volcano_label_mode == 'manual'",
-            selectizeInput("volcano_label_genes", "Genes to label", choices = NULL, selected = NULL, multiple = TRUE, options = list(dropdownParent = "body"))
-          ),
-          conditionalPanel(
-            "input.volcano_label_mode == 'top'",
-            numericInput("volcano_max_labels", "Maximum labels", value = 20, min = 0, max = 100, step = 1)
-          ),
-          numericInput("volcano_point_size", "Point size", value = 2.5, min = 0.2, max = 8, step = 0.1),
-          numericInput("volcano_point_alpha", "Point opacity", value = 0.72, min = 0.1, max = 1, step = 0.05),
-          numericInput("volcano_label_size", "Label size", value = 2.5, min = 0.5, max = 8, step = 0.1),
-          selectInput(
-            "volcano_font_family",
-            "Font family",
-            choices = c("Sans" = "sans", "Serif" = "serif", "Mono" = "mono"),
-            selected = "sans", selectize = FALSE),
-          checkboxInput("volcano_show_thresholds", "Show cutoff lines", value = TRUE),
-          checkboxInput("volcano_show_grid", "Show grid", value = TRUE),
-          numericInput("volcano_plot_width", "Display width (px)", value = 800, min = 400, max = 2400, step = 50),
-          numericInput("volcano_plot_height", "Display height (px)", value = 600, min = 300, max = 2400, step = 50),
-          selectInput(
-            "volcano_save_mode",
-            "Saved image size",
-            choices = c("Match display" = "match", "High-res 2x" = "double", "High-res 3x" = "triple", "High-res 5x" = "quintuple", "Custom" = "custom"),
-            selected = "double", selectize = FALSE),
-          conditionalPanel(
-            "input.volcano_save_mode == 'custom'",
-            numericInput("volcano_save_width", "Custom saved width (px)", value = 1800, min = 600, max = 8000, step = 100),
-            numericInput("volcano_save_height", "Custom saved height (px)", value = 1400, min = 600, max = 8000, step = 100),
-            numericInput("volcano_save_res", "Custom saved DPI", value = 192, min = 72, max = 600, step = 10)
-          )
+          selectInput("volcano_p_col", "P-value for both cutoffs", choices = c("Adjusted p-value (padj)" = "padj", "Raw p-value" = "pvalue"), selected = "padj", selectize = FALSE),
+          tags$fieldset(class = "volcano-control-group",
+            tags$legend("Point colors"),
+            div(class = "volcano-cutoffs",
+              numericInput("volcano_p_cutoff", "Maximum p-value", value = 0.05, min = 0, max = 1, step = "any"),
+              numericInput("volcano_lfc_cutoff", "Minimum |log2FC|", value = 1, min = 0, step = "any")),
+            checkboxInput("volcano_show_thresholds", "Show color cutoff lines", value = TRUE)),
+          tags$fieldset(class = "volcano-control-group",
+            tags$legend("Gene labels"),
+            selectInput(
+              "volcano_label_mode",
+              "Label selection",
+              choices = c("Top genes passing label cutoffs" = "top", "Select genes manually" = "manual", "No labels" = "none"),
+              selected = "top", selectize = FALSE),
+            conditionalPanel(
+              "input.volcano_label_mode == 'manual'",
+              selectizeInput("volcano_label_genes", "Genes to label", choices = NULL, selected = NULL, multiple = TRUE, options = list(dropdownParent = "body"))
+            ),
+            conditionalPanel(
+              "input.volcano_label_mode == 'top'",
+              div(class = "volcano-cutoffs",
+                numericInput("volcano_label_p_cutoff", "Maximum p-value", value = 0.05, min = 0, max = 1, step = "any"),
+                numericInput("volcano_label_lfc_cutoff", "Minimum |log2FC|", value = 1, min = 0, step = "any")),
+              numericInput("volcano_max_labels", "Maximum labels", value = 20, min = 0, max = 100, step = 1)
+            )),
+          tags$details(class = "volcano-options",
+            tags$summary("Plot appearance"),
+            selectInput(
+              "volcano_style",
+              "Volcano style",
+              choices = c("Clean publication" = "publication", "Minimal" = "minimal", "Dark" = "dark", "Colorblind" = "colorblind", "Soft" = "soft"),
+              selected = "publication", selectize = FALSE),
+            selectInput(
+              "volcano_palette",
+              "Volcano colors",
+              choices = c("Publication" = "publication", "Minimal" = "minimal", "Dark" = "dark", "Colorblind" = "colorblind", "Soft" = "soft"),
+              selected = "publication", selectize = FALSE),
+            numericInput("volcano_point_size", "Point size", value = 2.5, min = 0.2, max = 8, step = 0.1),
+            numericInput("volcano_point_alpha", "Point opacity", value = 0.72, min = 0.1, max = 1, step = 0.05),
+            numericInput("volcano_label_size", "Label size", value = 2.5, min = 0.5, max = 8, step = 0.1),
+            selectInput(
+              "volcano_font_family",
+              "Font family",
+              choices = c("Sans" = "sans", "Serif" = "serif", "Mono" = "mono"),
+              selected = "sans", selectize = FALSE),
+            checkboxInput("volcano_show_grid", "Show grid", value = TRUE)),
+          tags$details(class = "volcano-options",
+            tags$summary("Display and export size"),
+            numericInput("volcano_plot_width", "Display width (px)", value = 800, min = 400, max = 2400, step = 50),
+            numericInput("volcano_plot_height", "Display height (px)", value = 600, min = 300, max = 2400, step = 50),
+            selectInput(
+              "volcano_save_mode",
+              "Saved image size",
+              choices = c("Match display" = "match", "High-res 2x" = "double", "High-res 3x" = "triple", "High-res 5x" = "quintuple", "Custom" = "custom"),
+              selected = "double", selectize = FALSE),
+            conditionalPanel(
+              "input.volcano_save_mode == 'custom'",
+              numericInput("volcano_save_width", "Custom saved width (px)", value = 1800, min = 600, max = 8000, step = 100),
+              numericInput("volcano_save_height", "Custom saved height (px)", value = 1400, min = 600, max = 8000, step = 100),
+              numericInput("volcano_save_res", "Custom saved DPI", value = 192, min = 72, max = 600, step = 10)
+            ))
         ),
         conditionalPanel(
           "input.plot_subtab == 'Heatmap'",
@@ -2234,7 +2249,11 @@ app_tabs <- list(
           ),
           mainPanel(
             uiOutput("gsea_status_ui"),
-            h4("Collection Summary Plots"),
+            h4("Pathway enrichment"),
+            fluidRow(column(4, selectInput("gsea_chart_fdr", "Maximum FDR", c("0.05" = .05, "0.25" = .25, "All tested" = 1), selectize = FALSE)),
+                     column(4, selectInput("gsea_chart_direction", "Enrichment", c("Both directions" = "both", "Positive NES" = "up", "Negative NES" = "down"), selectize = FALSE)),
+                     column(4, selectInput("gsea_chart_limit", "Pathways shown", c(10, 20, 30), selectize = FALSE))),
+            uiOutput("gsea_chart_ui"),
             uiOutput("gsea_summary_plots_ui"),
             tags$hr(),
             tabsetPanel(
@@ -2243,7 +2262,8 @@ app_tabs <- list(
                 tags$div(
                   style = "max-height: 520px; overflow-y: auto; overflow-x: auto;",
                   table_widget("gsea_all_pathways_table")
-                )
+                ),
+                downloadButton("download_gsea_report", "Download full pathway report")
               ),
               tabPanel(
                 "Individual Pathway",
@@ -2754,37 +2774,20 @@ ui <- fluidPage(
       }
       .rna-files-table-shell table.dataTable {
         table-layout: auto !important;
-        min-width: 1120px !important;
+        width: 100%;
       }
-      .rna-files-table-shell table.dataTable thead th,
-      .rna-files-table-shell table.dataTable tbody td {
-        min-width: 0 !important;
-        max-width: none !important;
-        overflow: visible !important;
-        text-overflow: clip !important;
-        padding: 10px 12px !important;
-        vertical-align: middle !important;
+      .rna-files-table-shell table.dataTable td {
+        padding: 8px 10px;
+        vertical-align: middle;
       }
-      .rna-files-table-shell table.dataTable thead th:nth-child(1),
-      .rna-files-table-shell table.dataTable tbody td:nth-child(1) { min-width: 125px !important; }
-      .rna-files-table-shell table.dataTable thead th:nth-child(2),
-      .rna-files-table-shell table.dataTable tbody td:nth-child(2) { min-width: 145px !important; }
-      .rna-files-table-shell table.dataTable thead th:nth-child(3),
-      .rna-files-table-shell table.dataTable tbody td:nth-child(3) {
-        min-width: 360px !important;
-        max-width: 520px !important;
-        white-space: normal !important;
-        overflow-wrap: anywhere !important;
-        line-height: 1.35;
+      .rna-files-table-shell table.dataTable td:nth-child(3) {
+        white-space: normal;
+        overflow-wrap: anywhere;
+        min-width: 12ch;
       }
-      .rna-files-table-shell table.dataTable thead th:nth-child(4),
-      .rna-files-table-shell table.dataTable tbody td:nth-child(4) { min-width: 80px !important; }
-      .rna-files-table-shell table.dataTable thead th:nth-child(5),
-      .rna-files-table-shell table.dataTable tbody td:nth-child(5) { min-width: 145px !important; }
-      .rna-files-table-shell .btn-xs {
-        min-width: 70px;
-        margin: 0;
-      }
+      .rna-file-actions summary { cursor: pointer; color: #215951; font-weight: 650; }
+      .rna-file-actions[open] summary { margin-bottom: 6px; }
+      .rna-file-actions .btn-xs { white-space: nowrap; margin: 2px 0; }
       .tab-pane,
       .tab-content,
       .main-panel,
@@ -2913,16 +2916,19 @@ server <- function(input, output, session) {
   })
   rna_files_filtered <- reactive({
     files <- rna_files_for_tool()
+    extension <- tolower(tools::file_ext(sub("\\.gz$", "", files$File, ignore.case = TRUE)))
+    kind <- ifelse(extension %in% c("txt", "tsv", "csv", "xls", "xlsx"), "Tables",
+                   ifelse(extension %in% c("svg", "png", "pdf", "jpg"), "Figures",
+                          ifelse(extension %in% c("htm", "html"), "Reports", "Other")))
+    selected_kind <- value_or(input$rna_file_kind, "All types")
+    if (selected_kind != "All types") files <- files[kind == selected_kind, , drop = FALSE]
     sample <- value_or(input$rna_file_sample, "all")
     if (!identical(sample, "all")) files <- files[files$Sample == sample, , drop = FALSE]
     files
   })
   rna_files_display <- reactive({
     files <- rna_files_filtered()
-    if (!NROW(files)) {
-      return(data.frame(Tool = character(0), Sample = character(0), File = character(0), Size = character(0), Modified = character(0), `Copy path` = character(0), Download = character(0), Delete = character(0), stringsAsFactors = FALSE, check.names = FALSE))
-    }
-    display <- files[, c("Tool", "Sample", "File", "Size", "Modified", "Copy path"), drop = FALSE]
+    display <- files[, c("Tool", "Sample", "File", "Size", "Modified"), drop = FALSE]
     display$Download <- vapply(files[["Absolute path"]], function(path) sprintf(
       "<button type=\"button\" class=\"btn btn-primary btn-xs download-result-file\" data-path=\"%s\">Download</button>",
       htmltools::htmlEscape(path, attribute = TRUE)
@@ -2931,26 +2937,28 @@ server <- function(input, output, session) {
       "<button type=\"button\" class=\"btn btn-danger btn-xs delete-result-file\" data-path=\"%s\">Delete</button>",
       htmltools::htmlEscape(path, attribute = TRUE)
     ), character(1))
+    display$Actions <- if (nrow(files)) sprintf(
+      '<details class="rna-file-actions"><summary aria-label="Actions for %s">Actions</summary>%s %s %s</details>',
+      htmltools::htmlEscape(files$File, attribute = TRUE), files[["Copy path"]], display$Download, display$Delete
+    ) else character()
+    display$Download <- display$Delete <- NULL
+    display$Bytes <- files$Bytes
     display
   })
   if (DT_AVAILABLE) {
     output$rna_files_table <- DT::renderDT(DT::datatable(
       rna_files_display(),
       rownames = FALSE,
-      escape = FALSE,
+      escape = c("Tool", "Sample", "File", "Size", "Modified"),
       options = list(
         pageLength = 25,
         scrollX = TRUE,
         scrollCollapse = TRUE,
-        autoWidth = TRUE,
-        columnDefs = list(
-          list(width = "125px", targets = 0),
-          list(width = "145px", targets = 1),
-          list(width = "400px", targets = 2),
-          list(width = "80px", targets = 3),
-          list(width = "145px", targets = 4),
-          list(width = "90px", targets = 5:7)
-        )
+        autoWidth = FALSE,
+        order = list(list(4, "desc")),
+        columnDefs = list(list(targets = 3, orderData = 6),
+                          list(targets = 5, orderable = FALSE, searchable = FALSE),
+                          list(targets = 6, visible = FALSE, searchable = FALSE))
       ),
       callback = DT::JS(
         "table.on('click', 'button.copy-result-path', function(){",
@@ -2965,7 +2973,7 @@ server <- function(input, output, session) {
       )
     ))
   } else {
-    output$rna_files_table <- renderTable(rna_files_display())
+    output$rna_files_table <- renderTable(rna_files_filtered()[c("Tool", "Sample", "File", "Size", "Modified")])
   }
   output$download_rna_file_catalog <- downloadHandler(
     filename = function() paste0(project_name, "_file_catalog.csv"),
@@ -3486,7 +3494,7 @@ server <- function(input, output, session) {
     } else {
       idx <- tolower(display_df$Geneid) == tolower(trimws(q))
       hits <- display_df[idx, , drop = FALSE]
-      show_df <- if (nrow(hits) == 0) display_df else hits
+      show_df <- hits
     }
     sort_df_by_col(show_df, "Geneid", "asc")
   })
@@ -3494,8 +3502,8 @@ server <- function(input, output, session) {
   if (DT_AVAILABLE) {
     output$gene_search_table <- DT::renderDT({
       df <- raw_counts_table_df()
-      simple_dt(df, page_length = 50)
-    }, server = FALSE)
+      simple_dt(df, page_length = 25)
+    }, server = TRUE)
   } else {
     output$gene_search_table <- renderTable({
       df <- raw_counts_table_df()
@@ -3505,6 +3513,31 @@ server <- function(input, output, session) {
     }, striped = TRUE, bordered = TRUE, spacing = "s", rownames = TRUE)
   }
 
+  library_totals <- reactive({
+    req(count_matrix_available)
+    cols <- intersect(samples, names(count_matrix_df))
+    values <- count_matrix_df[cols]
+    data.frame(Sample = cols,
+               `Total counts` = vapply(values, sum, numeric(1)),
+               `Detected features` = vapply(values, function(x) sum(x > 0), numeric(1)),
+               check.names = FALSE, row.names = NULL)
+  })
+  output$download_rna_library_totals <- downloadHandler(
+    filename = function() download_filename("sample_totals"),
+    content = function(file) write_csv_download(library_totals(), file)
+  )
+  if (DT_AVAILABLE) {
+    output$rna_library_table <- DT::renderDT({
+      totals <- library_totals()
+      widget <- simple_dt(totals, page_length = 25)
+      if (!nrow(totals) || max(totals[["Total counts"]]) <= 0) return(widget)
+      DT::formatStyle(widget, "Total counts",
+                      backgroundImage = DT::styleColorBar(c(0, totals[["Total counts"]]), "#d8eae8"),
+                      backgroundSize = "95% 55%", backgroundRepeat = "no-repeat", backgroundPosition = "center")
+    })
+  } else {
+    output$rna_library_table <- renderTable(format_numeric_commas(library_totals()))
+  }
   output$download_raw_counts_table <- downloadHandler(
     filename = function() download_filename("counts_raw_featurecounts"),
     content = function(file) write_csv_download(safe_download_df(raw_counts_table_df()), file)
@@ -3861,8 +3894,8 @@ server <- function(input, output, session) {
     if (DT_AVAILABLE) {
       output$deseq_counts_table <- DT::renderDT({
         df <- deseq_counts_table_df()
-        simple_dt(df, page_length = 50)
-      }, server = FALSE)
+        simple_dt(df, page_length = 25)
+      }, server = TRUE)
     } else {
       output$deseq_counts_table <- renderTable({
         show_df <- deseq_counts_table_df()
@@ -4128,19 +4161,22 @@ server <- function(input, output, session) {
       selectizeInput("pca_include_values", "Include values", choices = vals, selected = vals, multiple = TRUE, options = list(dropdownParent = "body"))
     })
 
-    pca_source_df <- reactive({
-      selected_path <- NULL
-      treatment_value <- value_or(input$plot_treatment, "")
-      control_value <- value_or(input$plot_control, "")
-      if (nzchar(treatment_value) && nzchar(control_value)) {
-        candidate <- normalized_counts_path(input$plot_treatment, input$plot_control, "gene_id")
-        if (file.exists(candidate)) selected_path <- candidate
-      }
-      if (is.null(selected_path)) selected_path <- first_normalized_counts_path("gene_id")
-      if (is.null(selected_path)) selected_path <- first_normalized_counts_path("gene_name")
-      read_normalized_counts(selected_path)
+    pca_files <- unlist(lapply(c("gene_id", "gene_name"), function(mode) {
+      root <- deseq2_result_dir(mode)
+      files <- list.files(root, pattern = "^normalized_counts_.*\\.txt$", full.names = TRUE)
+      labels <- sub("^normalized_counts_", "", tools::file_path_sans_ext(basename(files)))
+      if (!length(files)) return(character())
+      stats::setNames(files, paste(labels, mode, sep = " · "))
+    }), use.names = TRUE)
+    output$pca_source_ui <- renderUI({
+      if (!length(pca_files)) return(NULL)
+      selectInput("pca_source", "Count matrix for PCA", choices = pca_files, selectize = FALSE)
     })
-
+    pca_source_df <- reactive({
+      path <- req(input$pca_source)
+      req(path %in% pca_files)
+      read_normalized_counts(path)
+    })
     output$pca_plot <- renderPlot({
       df <- pca_source_df()
       validate(need(!is.null(df), "No DESeq2 normalized-counts file is available for PCA. Finish DESeq2, then click Refresh results."))
@@ -4152,7 +4188,8 @@ server <- function(input, output, session) {
         metadata = design_df,
         color_col = color_col,
         include_values = value_or(input$pca_include_values, character(0)),
-        label_samples = isTRUE(input$pca_label_samples)
+        label_samples = isTRUE(input$pca_label_samples),
+        top_features = as.integer(value_or(input$pca_features, 500L))
       )
     }, width = function() {
       as.numeric(value_or(input$pca_plot_width, 900))
@@ -4220,31 +4257,36 @@ server <- function(input, output, session) {
       req(!is.null(df))
       p_col <- value_or(input$volcano_p_col, "padj")
       validate(need(p_col %in% colnames(df), "Selected p-value column is not present in the DEG table."))
-      plot_df <- prepare_volcano_df(
-        df,
-        p_col = p_col,
-        p_cutoff = as.numeric(value_or(input$volcano_p_cutoff, 0.05)),
-        lfc_cutoff = as.numeric(value_or(input$volcano_lfc_cutoff, 1))
-      )
-      validate(need(!is.null(plot_df) && nrow(plot_df) > 0, "No usable log2FoldChange and p-value rows were found."))
-      labels <- volcano_label_genes(
-        plot_df,
-        mode = value_or(input$volcano_label_mode, "top"),
-        manual_genes = value_or(input$volcano_label_genes, character(0)),
-        max_labels = value_or(input$volcano_max_labels, 20)
-      )
-      list(plot_df = plot_df, labels = labels, p_col = p_col)
+      color_p <- input$volcano_p_cutoff
+      color_lfc <- input$volcano_lfc_cutoff
+      valid_p <- function(x) isTRUE(length(x) == 1 && is.finite(x) && x >= 0 && x <= 1)
+      valid_lfc <- function(x) isTRUE(length(x) == 1 && is.finite(x) && x >= 0)
+      validate(need(valid_p(color_p), "Enter a color p-value from 0 to 1."),
+               need(valid_lfc(color_lfc), "Enter a nonnegative color fold-change cutoff."))
+      plot_df <- prepare_volcano_df(df, p_col, color_p, color_lfc)
+      validate(need(nrow(plot_df) > 0, "No usable log2FoldChange and p-value rows were found."))
+      mode <- value_or(input$volcano_label_mode, "top")
+      max_labels <- input$volcano_max_labels
+      label_p <- input$volcano_label_p_cutoff
+      label_lfc <- input$volcano_label_lfc_cutoff
+      if (identical(mode, "top")) {
+        validate(need(valid_p(label_p), "Enter a label p-value from 0 to 1."),
+                 need(valid_lfc(label_lfc), "Enter a nonnegative label fold-change cutoff."),
+                 need(isTRUE(length(max_labels) == 1 && is.finite(max_labels) && max_labels >= 0 &&
+                               max_labels <= 100 && max_labels == floor(max_labels)), "Enter a whole number of labels from 0 to 100."))
+      }
+      label_rows <- volcano_label_rows(plot_df, mode, input$volcano_label_genes, max_labels, label_p, label_lfc)
+      list(plot_df = plot_df, label_rows = label_rows, p_col = p_col, color_p = color_p, color_lfc = color_lfc)
     })
 
-    output$deg_volcano_plot <- renderPlot({
-      vp <- volcano_plot_state()
+    render_current_volcano <- function(vp) {
       draw_volcano_plot(
         vp$plot_df,
-        labels = vp$labels,
+        label_rows = vp$label_rows,
         title = sprintf("%s vs %s", value_or(input$plot_treatment, "treatment"), value_or(input$plot_control, "control")),
-        subtitle = sprintf("%s, %s", vp$p_col, if (identical(plot_effective_label_mode(), "gene_name")) "gene names" else "gene IDs"),
-        p_cutoff = as.numeric(value_or(input$volcano_p_cutoff, 0.05)),
-        lfc_cutoff = as.numeric(value_or(input$volcano_lfc_cutoff, 1)),
+        p_col = vp$p_col,
+        p_cutoff = vp$color_p,
+        lfc_cutoff = vp$color_lfc,
         style = value_or(input$volcano_style, "publication"),
         palette_style = value_or(input$volcano_palette, "publication"),
         point_size = value_or(input$volcano_point_size, 2.5),
@@ -4254,6 +4296,10 @@ server <- function(input, output, session) {
         show_grid = isTRUE(input$volcano_show_grid),
         font_family = heatmap_font_family(input$volcano_font_family)
       )
+    }
+
+    output$deg_volcano_plot <- renderPlot({
+      render_current_volcano(volcano_plot_state())
     }, width = function() {
       as.numeric(value_or(input$volcano_plot_width, 900))
     }, height = function() {
@@ -4288,23 +4334,7 @@ server <- function(input, output, session) {
         save_res <- as.numeric(value_or(input$volcano_save_res, 192))
       }
       png(out_path, width = save_width, height = save_height, units = "px", res = save_res)
-      draw_volcano_plot(
-        vp$plot_df,
-        labels = vp$labels,
-        title = sprintf("%s vs %s", value_or(input$plot_treatment, "treatment"), value_or(input$plot_control, "control")),
-        subtitle = sprintf("%s, %s", vp$p_col, if (identical(plot_effective_label_mode(), "gene_name")) "gene names" else "gene IDs"),
-        p_cutoff = as.numeric(value_or(input$volcano_p_cutoff, 0.05)),
-        lfc_cutoff = as.numeric(value_or(input$volcano_lfc_cutoff, 1)),
-        style = value_or(input$volcano_style, "publication"),
-        palette_style = value_or(input$volcano_palette, "publication"),
-        point_size = value_or(input$volcano_point_size, 2.5),
-        point_alpha = value_or(input$volcano_point_alpha, 0.72),
-        label_size = value_or(input$volcano_label_size, 2.5),
-        show_thresholds = isTRUE(input$volcano_show_thresholds),
-        show_grid = isTRUE(input$volcano_show_grid),
-        font_family = heatmap_font_family(input$volcano_font_family)
-      )
-      dev.off()
+      tryCatch(render_current_volcano(vp), finally = dev.off())
       showNotification(sprintf("Saved volcano plot to %s", out_path), type = "message", duration = 6)
     })
 
@@ -4652,10 +4682,23 @@ server <- function(input, output, session) {
       }
       tags$div(
         style = "margin-bottom: 12px; padding: 10px 12px; background: #eef5ff; border: 1px solid #b9d0f5; border-radius: 6px;",
-        sprintf("Showing GSEA for %s vs %s using %s.", input$gsea_treatment, input$gsea_control, input$gsea_compare_col)
+        if ("Ranking" %in% names(gsea_report_df())) {
+          sprintf("Signed DESeq2 Wald ranking. Positive scores favor %s. Negative scores favor %s.", input$gsea_treatment, input$gsea_control)
+        } else {
+          sprintf("Saved enrichment report for %s vs %s.", input$gsea_treatment, input$gsea_control)
+        }
       )
     })
 
+    gsea_overview <- reactive({
+      report <- req(gsea_report_df())
+      fields <- intersect(c("Term", "NES", "FDR q-val", "NOM p-val", "Tag %", "Gene %"), names(report))
+      report[, fields, drop = FALSE]
+    })
+    output$download_gsea_report <- downloadHandler(
+      filename = function() download_filename(paste(input$gsea_treatment, "vs", input$gsea_control, input$gsea_collection, sep = "_")),
+      content = function(file) write_csv_download(gsea_report_df(), file)
+    )
     if (DT_AVAILABLE) {
       output$gsea_pathway_table <- DT::renderDT({
         df <- gsea_report_df()
@@ -4666,7 +4709,7 @@ server <- function(input, output, session) {
       }, server = FALSE)
 
       output$gsea_all_pathways_table <- DT::renderDT({
-        df <- gsea_report_df()
+        df <- gsea_overview()
         req(!is.null(df))
         simple_dt(df, page_length = 50)
       }, server = FALSE)
@@ -4680,12 +4723,49 @@ server <- function(input, output, session) {
       }, striped = TRUE, bordered = TRUE, spacing = "s", rownames = FALSE)
 
       output$gsea_all_pathways_table <- renderTable({
-        df <- gsea_report_df()
+        df <- gsea_overview()
         req(!is.null(df))
         format_gsea_table(df)
       }, striped = TRUE, bordered = TRUE, spacing = "s", rownames = FALSE)
     }
 
+    chart_pathways <- reactive({
+      report <- gsea_report_df()
+      validate(need(all(c("NES", "Term", "FDR q-val") %in% names(report)), "This report needs pathway names, NES and FDR to draw a chart."))
+      nes <- suppressWarnings(as.numeric(report$NES))
+      fdr <- suppressWarnings(as.numeric(report[["FDR q-val"]]))
+      keep <- is.finite(nes) & is.finite(fdr) & fdr <= as.numeric(value_or(input$gsea_chart_fdr, .05))
+      direction <- value_or(input$gsea_chart_direction, "both")
+      if (direction == "up") keep <- keep & nes > 0
+      if (direction == "down") keep <- keep & nes < 0
+      df <- data.frame(term = as.character(report$Term), nes = nes, fdr = fdr)[keep, , drop = FALSE]
+      head(df[order(df$fdr, -abs(df$nes), df$term), , drop = FALSE], as.integer(value_or(input$gsea_chart_limit, 10)))
+    })
+    pathway_figure <- reactive({
+      df <- chart_pathways()
+      req(nrow(df) > 0)
+      df$term <- factor(df$term, levels = unique(df$term[order(df$nes)]))
+      ggplot2::ggplot(df, ggplot2::aes(nes, term, fill = nes > 0)) +
+        ggplot2::geom_col(width = .63) + ggplot2::geom_vline(xintercept = 0, colour = "#475569") +
+        ggplot2::scale_fill_manual(values = c("TRUE" = "#b74924", "FALSE" = "#21669a"), guide = "none") +
+        ggplot2::scale_y_discrete(labels = function(x) vapply(gsub("_", " ", x), function(y) paste(strwrap(y, 32), collapse = "\n"), character(1))) +
+        ggplot2::labs(x = "Normalized enrichment score (NES)", y = NULL,
+                      title = paste(input$gsea_treatment, "vs", input$gsea_control), subtitle = input$gsea_collection) +
+        ggplot2::theme_minimal(base_size = 12) +
+        ggplot2::theme(panel.grid.major.y = ggplot2::element_blank(), panel.grid.minor = ggplot2::element_blank(),
+                       plot.title = ggplot2::element_text(face = "bold"))
+    })
+    output$gsea_chart_ui <- renderUI({
+      df <- chart_pathways()
+      if (!nrow(df)) return(status_box("No pathways meet these filters. Select All tested or change the direction to explore the report.", "info"))
+      tagList(plotOutput("gsea_nes_chart", height = paste0(125 + 53 * nrow(df), "px")),
+              downloadButton("download_gsea_chart", "Download chart PDF"))
+    })
+    output$gsea_nes_chart <- renderPlot(print(pathway_figure()))
+    output$download_gsea_chart <- downloadHandler(
+      filename = function() download_filename(paste0("enrichment_", input$gsea_collection), ext = "pdf"),
+      content = function(file) ggplot2::ggsave(file, pathway_figure(), device = "pdf", width = 9, height = 2 + .55 * nrow(chart_pathways()))
+    )
     output$gsea_summary_plots_ui <- renderUI({
       req(input$gsea_treatment, input$gsea_control, input$gsea_collection)
       comp_dir <- gsea_comp_dir()
@@ -4702,7 +4782,8 @@ server <- function(input, output, session) {
       }
       dotplot_rel <- plot_rel(sprintf("DotPlot_Top10.%s.png", input$gsea_collection))
       enrich_rel <- plot_rel(sprintf("EnrichmentPlot_Top10.%s.png", input$gsea_collection))
-      tags$div(
+      if (is.null(dotplot_rel) && is.null(enrich_rel)) return(NULL)
+      tags$details(tags$summary("Saved pipeline figures"),
         if (!is.null(dotplot_rel))
           tags$img(src = dotplot_rel, style = "max-width: 100%; border: 1px solid #ddd; margin-bottom: 12px;"),
         if (!is.null(enrich_rel))
@@ -4712,8 +4793,8 @@ server <- function(input, output, session) {
 
     output$gsea_pathway_plots_ui <- renderUI({
       req(input$gsea_treatment, input$gsea_control, input$gsea_pathway)
-      pdf_rel <- pathway_pdf_relpath(input$gsea_treatment, input$gsea_control, input$gsea_pathway, heatmap = FALSE)
-      heatmap_rel <- pathway_pdf_relpath(input$gsea_treatment, input$gsea_control, input$gsea_pathway, heatmap = TRUE)
+      pdf_rel <- pathway_pdf_relpath(input$gsea_treatment, input$gsea_control, input$gsea_collection, input$gsea_pathway, heatmap = FALSE)
+      heatmap_rel <- pathway_pdf_relpath(input$gsea_treatment, input$gsea_control, input$gsea_collection, input$gsea_pathway, heatmap = TRUE)
       if (is.null(pdf_rel) && is.null(heatmap_rel)) {
         return(tags$p("No pathway-specific plot files found for this pathway."))
       }
