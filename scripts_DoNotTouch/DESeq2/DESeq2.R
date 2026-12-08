@@ -6,7 +6,10 @@ args <- commandArgs(trailingOnly = TRUE)
 outpath <- args[3]
 reference <- args[4]
 comparison <- args[5]
-counts_in <- read.delim(args[1], check.names = FALSE, row.names = NULL)
+# The standardized matrix uses Geneid, which may contain numeric-looking identifiers.
+count_header <- names(read.delim(args[1], nrows = 0L, check.names = FALSE))
+column_types <- if (length(count_header) > 1L) c("character", rep(NA, length(count_header) - 1L)) else NA
+counts_in <- read.delim(args[1], colClasses = column_types, check.names = FALSE, row.names = NULL)
 if (ncol(counts_in) < 2L) counts_in <- read.table(args[1], header = TRUE, check.names = FALSE, row.names = NULL)
 ids <- trimws(as.character(counts_in[[1]]))
 counts_in <- counts_in[-1]
