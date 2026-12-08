@@ -98,9 +98,9 @@ jpplot_point_layer <- function(plot, color = jpplot_colors[[7]]) {
   plot
 }
 
-read_delim_safe <- function(path) {
+read_delim_safe <- function(path, col_classes = NA) {
   reader <- if (grepl("\\.csv$", path, ignore.case = TRUE)) utils::read.csv else utils::read.delim
-  tryCatch(reader(path, check.names = FALSE, stringsAsFactors = FALSE, comment.char = "", quote = ""),
+  tryCatch(reader(path, check.names = FALSE, stringsAsFactors = FALSE, colClasses = col_classes, comment.char = "", quote = ""),
            error = function(e) stop("Could not read ", path, ": ", conditionMessage(e)))
 }
 
@@ -238,7 +238,7 @@ if (!is.finite(params$harmony_max_iter) || params$harmony_max_iter < 1) params$h
 if (!is.finite(params$seed)) params$seed <- 1234L
 set.seed(params$seed)
 
-samples <- read_delim_safe(samples_path)
+samples <- read_delim_safe(samples_path, col_classes = "character")
 required <- c("sample_id", "input_path")
 if (!all(required %in% names(samples))) stop("Sample manifest requires columns: ", paste(required, collapse = ", "))
 samples$sample_id <- trimws(as.character(samples$sample_id))
