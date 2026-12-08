@@ -214,7 +214,7 @@ def input_kind(path: Path):
     if suffix == ".h5ad":
         return "scanpy_h5ad"
     if path.is_dir() or suffix == ".h5":
-        if any(re.fullmatch(r"(?:.+_)?raw_(?:feature_bc_matrix|gene_bc_matrices)(?:[.]h5)?", part, re.I) for part in path.parts):
+        if any(re.fullmatch(r"(?:.+_)?raw_(?:feature_bc_matrix|gene_bc_matrices)(?:_h5)?(?:[.]h5)?", part, re.I) for part in path.parts):
             raise SystemExit(f"Select the filtered Cell Ranger output. The raw barcode matrix includes uncalled droplets: {path}")
         return "filtered_10x_matrix"
     raise SystemExit(f"Unsupported input type: {path}. Choose an AnnData H5AD, filtered 10x MEX directory or Cell Ranger H5.")
@@ -303,7 +303,7 @@ def input_status_one(adata, sample_id: str, kind: str, raw_count_source: str):
         "assays_detected": "AnnData",
         "rna_count_layers_detected": raw_count_source,
         "rna_normalized_layers_detected": "; ".join(
-            name for name in layer_names if name.lower() not in {"counts", "raw"}
+            name for name in layer_names if name.lower() not in {"counts", "raw_counts", "raw"}
         ),
         "sct_detected": False,
         "integrated_detected": any(
@@ -344,7 +344,12 @@ def read_one(row, figures: Path):
     kind = input_kind(path)
     if kind == "scanpy_h5ad":
         x = sc.read_h5ad(path)
-        raw_layer = next((name for name in ("counts", "raw") if name in x.layers and counts_like(x.layers[name])), None)
+        if "X_umap" not in x.obsm:
+            alias = next((key for key in x.obsm if key.lower() in {"x_umap", "umap"}), None)
+            if alias is not None:
+                x.obsm["X_umap"] = x.obsm[alias].copy()
+        count_names = ("counts", "raw_counts", "raw")
+        raw_layer = next((name for name in count_names if name in x.layers and counts_like(x.layers[name])), None)
         if raw_layer is not None:
             raw_count_source = f"layers['{raw_layer}']"
         elif x.raw is not None and counts_like(x.raw.X):
@@ -353,7 +358,7 @@ def read_one(row, figures: Path):
             raw_count_source = "X"
         else:
             raise SystemExit(
-                f"{path} does not expose raw integer-like counts in X, layers['counts'/'raw'], or raw. "
+                f"{path} does not expose raw integer-like counts in X, layers['counts'/'raw_counts'/'raw'], or raw. "
                 "Export an AnnData object with raw counts or select a filtered 10x matrix."
             )
         status = input_status_one(x, str(row.sample_id), kind, raw_count_source)
@@ -472,15 +477,15 @@ def save_dashboard_expression(adata, tables: Path, max_genes=1000):
     pd.DataFrame({"gene": adata.var_names[selected].astype(str)}).to_csv(tables / "dashboard_gene_expression_genes.tsv", sep="\t", index=False)
 
 
-def save_umap_coordinates(adata, tables: Path):
+def save_umap_coordinates(adata, tables: Path, filename="umap_coordinates.tsv"):
     """Write the interactive dashboard coordinates as soon as UMAP exists."""
-    umap_table = pd.DataFrame(adata.obsm["X_umap"][:, :2], index=adata.obs_names, columns=["UMAP_1", "UMAP_2"])
+    umap_table = pd.DataFrame(np.asarray(adata.obsm["X_umap"])[:, :2], index=adata.obs_names, columns=["UMAP_1", "UMAP_2"])
     umap_metadata = adata.obs.copy()
     if "cell" in umap_metadata.columns:
         umap_metadata = umap_metadata.rename(columns={"cell": "input_cell"})
     umap_table = pd.concat([umap_table, umap_metadata], axis=1)
     umap_table.insert(0, "cell", umap_table.index.astype(str))
-    umap_table.to_csv(tables / "umap_coordinates.tsv", sep="\t", index=False)
+    umap_table.to_csv(tables / filename, sep="\t", index=False)
 
 
 def qc_recommendations(adata):
@@ -1298,6 +1303,8 @@ def main():
             and bool(detected.iloc[0].get("umap_detected", False))
             and bool(detected.iloc[0].get("clusters_detected", False))
         )
+        if len(samples) == 1 and "X_umap" in adata.obsm:
+            save_umap_coordinates(adata, tables, "input_umap_coordinates.tsv")
         if reusable_processed_input:
             if "cluster" not in adata.obs.columns:
                 for cluster_source in ("leiden", "louvain", "seurat_clusters"):
@@ -1315,6 +1322,7 @@ def main():
             sc.pp.log1p(processed)
             processed.raw = processed
             write_h5ad_checkpoint(processed, processed_object)
+            pd.DataFrame({"gene": processed.var_names}).to_csv(tables / "dashboard_all_genes.tsv", sep="\t", index=False)
             del processed
         write_h5ad_checkpoint(adata, input_checkpoint)
         mark_complete("inspect")

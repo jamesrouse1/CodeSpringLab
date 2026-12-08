@@ -289,7 +289,7 @@ input_kind <- function(path) {
   if (grepl("\\.rds$", lower)) return("seurat_rds")
   if (grepl("\\.h5ad$", lower)) return("scanpy_h5ad")
   if (dir.exists(path) || grepl("[.]h5$", lower)) {
-    if (grepl("(^|/)([^/]+_)?raw_(feature_bc_matrix|gene_bc_matrices)([.]h5)?(/|$)", lower)) {
+    if (grepl("(^|/)([^/]+_)?raw_(feature_bc_matrix|gene_bc_matrices)(_h5)?([.]h5)?(/|$)", lower)) {
       stop("Select the filtered Cell Ranger output. The raw barcode matrix includes uncalled droplets: ", path)
     }
     return("filtered_10x_matrix")
@@ -324,18 +324,27 @@ read_10x_matrix <- function(path) {
     if (!requireNamespace("hdf5r", quietly = TRUE)) stop("Reading a Cell Ranger H5 requires hdf5r in the Seurat runtime.")
     file <- hdf5r::H5File$new(path, mode = "r")
     on.exit(file$close_all())
-    if (!file$exists("matrix/features/feature_type")) stop("Expected a Cell Ranger feature-barcode H5. For older genome-specific matrices use the filtered MEX directory: ", path)
-    types <- file[["matrix/features/feature_type"]][]
-    genes <- which(types == "Gene Expression")
-    if (!length(genes)) stop("No Gene Expression features in ", path)
-    # Read the Cell Ranger CSC arrays directly so that a one-gene modality
-    # remains a two-dimensional sparse matrix.
-    group <- file[["matrix"]]
+    if (file$exists("matrix")) {
+      group <- file[["matrix"]]
+      features <- group[["features/name"]][]
+      genes <- which(group[["features/feature_type"]][] == "Gene Expression")
+      if (!length(genes)) stop("No Gene Expression features in ", path)
+    } else {
+      # Cell Ranger v2 stores a separate sparse matrix inside each genome group.
+      contents <- file$ls(recursive = FALSE)
+      genomes <- contents$name[contents$obj_type == "H5I_GROUP"]
+      genomes <- genomes[vapply(genomes, function(name) file$exists(paste0(name, "/gene_names")), logical(1))]
+      if (length(genomes) != 1L) stop("Select a single-genome filtered 10x H5 or a filtered MEX directory: ", path)
+      group <- file[[genomes[[1]]]]
+      features <- group[["gene_names"]][]
+      genes <- seq_along(features)
+    }
+    # Keep a one-gene modality two-dimensional.
     counts <- Matrix::sparseMatrix(i = group[["indices"]][], p = group[["indptr"]][],
       x = as.numeric(group[["data"]][]), dims = group[["shape"]][], index1 = FALSE,
       dimnames = list(NULL, group[["barcodes"]][]))
     counts <- counts[genes, , drop = FALSE]
-    rownames(counts) <- make.unique(group[["features/name"]][][genes])
+    rownames(counts) <- make.unique(features[genes])
     return(counts)
   }
   pick <- function(stems) {
@@ -389,6 +398,16 @@ input_status_one <- function(obj, sample_id, kind) {
   )
 }
 
+write_umap_coordinates <- function(obj, filename) {
+  umap_coordinates <- as.data.frame(Seurat::Embeddings(obj, reduction = "umap"), check.names = FALSE)
+  colnames(umap_coordinates)[seq_len(min(2L, NCOL(umap_coordinates)))] <- c("UMAP_1", "UMAP_2")[seq_len(min(2L, NCOL(umap_coordinates)))]
+  if (!all(c("UMAP_1", "UMAP_2") %in% names(umap_coordinates))) stop("The UMAP needs two coordinate columns.")
+  umap_metadata <- obj@meta.data[rownames(umap_coordinates), , drop = FALSE]
+  if ("cell" %in% names(umap_metadata)) names(umap_metadata)[names(umap_metadata) == "cell"] <- "input_cell"
+  umap_table <- data.frame(cell = rownames(umap_coordinates), umap_coordinates[, c("UMAP_1", "UMAP_2"), drop = FALSE], umap_metadata, check.names = FALSE)
+  utils::write.table(umap_table, file.path(tables_dir, filename), sep = "\t", row.names = FALSE, quote = FALSE)
+}
+
 save_input_umap <- function(obj, sample_id) {
   umap_name <- names(obj@reductions)[tolower(names(obj@reductions)) == "umap"]
   if (!length(umap_name)) return(invisible(NULL))
@@ -435,6 +454,11 @@ read_one <- function(row) {
       stop("Seurat input ", sample_id, " has no RNA assay with raw count layers. A full QC/normalization workflow must start from raw counts.")
     }
     obj[["RNA"]] <- obj[[assay]]
+  }
+  # Normalize the common uppercase reduction name in the working copy.
+  reductions <- names(obj@reductions)
+  if (!"umap" %in% reductions && sum(tolower(reductions) == "umap") == 1L) {
+    names(obj@reductions)[tolower(reductions) == "umap"] <- "umap"
   }
   input_status <- input_status_one(obj, sample_id, kind)
   rna_count_layers <- grep("^counts($|\\.)", assay_layers_safe(obj, "RNA"), value = TRUE)
@@ -663,14 +687,22 @@ if (stage %in% c("inspect", "qc", "all")) {
     identical(input_processing_status$input_kind[[1]], "seurat_rds") &&
     isTRUE(input_processing_status$umap_detected[[1]]) &&
     isTRUE(input_processing_status$clusters_detected[[1]])
+  if (NROW(samples) == 1L && isTRUE(input_processing_status$umap_detected[[1]])) {
+    write_umap_coordinates(pre_qc_merged, "input_umap_coordinates.tsv")
+  }
   if (reusable_processed_input) {
     if (!"cluster" %in% colnames(pre_qc_merged@meta.data)) {
       cluster_source <- intersect(c("seurat_clusters", "cluster"), colnames(pre_qc_merged@meta.data))
       if (length(cluster_source)) pre_qc_merged$cluster <- as.character(pre_qc_merged[[cluster_source[[1]]]][, 1])
     }
+    if (!length(grep("^data($|\\.)", assay_layers_safe(pre_qc_merged, "RNA")))) {
+      # Marker plots need normalized values even when only counts and coordinates were saved.
+      pre_qc_merged <- Seurat::NormalizeData(pre_qc_merged, assay = "RNA", verbose = FALSE)
+    }
     attr(pre_qc_merged, "codespring_integration") <- "existing input object"
     attr(pre_qc_merged, "codespring_doublets_removed") <- 0
     atomic_save_rds(pre_qc_merged, file.path(objects_dir, "processed_seurat.rds"), compress = FALSE)
+    utils::write.table(data.frame(gene = rownames(pre_qc_merged[["RNA"]])), file.path(tables_dir, "dashboard_all_genes.tsv"), sep = "\t", row.names = FALSE, quote = FALSE)
   }
   saveRDS(list(objects = objects, cells_before_qc = cells_before_qc, samples = samples), checkpoint_path("01_input"))
   stage_marker("inspect")
@@ -1024,13 +1056,7 @@ if (integration %in% c("rpca", "cca", "harmony") && length(unique(batch_values[n
   if (length(unique(as.character(obj$sample_id))) > 1L) {
     save_plot(categorical_dimplot(obj, reduction = "umap", group.by = "sample_id", shuffle = TRUE), "04_umap_samples_pre_annotation.png", 8, 6)
   }
-  cluster_umap <- as.data.frame(Seurat::Embeddings(obj, reduction = "umap"), check.names = FALSE)
-  colnames(cluster_umap)[seq_len(min(2L, NCOL(cluster_umap)))] <- c("UMAP_1", "UMAP_2")[seq_len(min(2L, NCOL(cluster_umap)))]
-  if (!all(c("UMAP_1", "UMAP_2") %in% names(cluster_umap))) stop("The final UMAP does not contain two coordinates.")
-  cluster_metadata <- obj@meta.data
-  if ("cell" %in% names(cluster_metadata)) names(cluster_metadata)[names(cluster_metadata) == "cell"] <- "input_cell"
-  cluster_umap_table <- data.frame(cell = rownames(cluster_umap), cluster_umap[, c("UMAP_1", "UMAP_2"), drop = FALSE], cluster_metadata, check.names = FALSE)
-  utils::write.table(cluster_umap_table, file.path(tables_dir, "umap_coordinates.tsv"), sep = "\t", row.names = FALSE, quote = FALSE)
+  write_umap_coordinates(obj, "umap_coordinates.tsv")
   saveRDS(list(object = obj, integration = integration, samples = samples, doublet_summary = doublet_summary), checkpoint_path("04_clustered"))
   # The interactive dashboard reads this normalized checkpoint directly until
   # annotation or signature scoring creates a modified final object. Keep the
@@ -1115,13 +1141,7 @@ write_interactive_metadata_tables <- function(obj) {
   utils::write.table(cell_metadata, file.path(tables_dir, "cell_metadata.tsv"), sep = "\t", row.names = FALSE, quote = FALSE)
 
   if (!"umap" %in% names(obj@reductions)) return(invisible(FALSE))
-  umap_coordinates <- as.data.frame(Seurat::Embeddings(obj, reduction = "umap"), check.names = FALSE)
-  colnames(umap_coordinates)[seq_len(min(2L, NCOL(umap_coordinates)))] <- c("UMAP_1", "UMAP_2")[seq_len(min(2L, NCOL(umap_coordinates)))]
-  if (!all(c("UMAP_1", "UMAP_2") %in% names(umap_coordinates))) stop("The final UMAP does not contain two coordinates.")
-  umap_metadata <- obj@meta.data[rownames(umap_coordinates), , drop = FALSE]
-  if ("cell" %in% names(umap_metadata)) names(umap_metadata)[names(umap_metadata) == "cell"] <- "input_cell"
-  umap_table <- data.frame(cell = rownames(umap_coordinates), umap_coordinates[, c("UMAP_1", "UMAP_2"), drop = FALSE], umap_metadata, check.names = FALSE)
-  utils::write.table(umap_table, file.path(tables_dir, "umap_coordinates.tsv"), sep = "\t", row.names = FALSE, quote = FALSE)
+  write_umap_coordinates(obj, "umap_coordinates.tsv")
   invisible(TRUE)
 }
 

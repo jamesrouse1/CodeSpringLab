@@ -32,7 +32,7 @@ object <- FindVariableFeatures(object, nfeatures = 120L, verbose = FALSE)
 object <- ScaleData(object, verbose = FALSE)
 object <- RunPCA(object, npcs = 8L, verbose = FALSE)
 coordinates <- matrix(stats::rnorm(ncol(object) * 2L), ncol = 2L, dimnames = list(colnames(object), c("UMAP_1", "UMAP_2")))
-object[["umap"]] <- CreateDimReducObject(embeddings = coordinates, key = "UMAP_", assay = "RNA")
+object[["UMAP"]] <- CreateDimReducObject(embeddings = coordinates, key = "UMAP_", assay = "RNA")
 object$seurat_clusters <- factor(rep(c("0", "1"), each = ncol(object) / 2L))
 Seurat::Idents(object) <- object$seurat_clusters
 object$cell_type <- ifelse(object$seurat_clusters == "0", "Type A", "Type B")
@@ -40,6 +40,7 @@ object$cell_type <- ifelse(object$seurat_clusters == "0", "Type A", "Type B")
 object$condition <- rep(c("control", "treated"), length.out = ncol(object))
 object$sample_id <- rep(c("donor_1", "donor_2"), length.out = ncol(object))
 source_object <- file.path(work, "processed.rds")
+object[["RNA"]]$data <- NULL
 saveRDS(object, source_object)
 source_md5 <- unname(tools::md5sum(source_object))
 manifest <- file.path(work, "samples.tsv")
@@ -62,6 +63,11 @@ run <- function(stage) {
 run("inspect")
 stopifnot(file.exists(file.path(output, "objects", "processed_seurat.rds")))
 resumed <- readRDS(file.path(output, "objects", "processed_seurat.rds"))
+exported <- read.delim(file.path(output, "tables", "input_umap_coordinates.tsv"))
+stopifnot("data" %in% SeuratObject::Layers(resumed[["RNA"]]),
+          identical(exported$cell, colnames(resumed)),
+          isTRUE(all.equal(unname(as.matrix(exported[, c("UMAP_1", "UMAP_2")])), unname(coordinates))),
+          identical(read.delim(file.path(output, "tables", "dashboard_all_genes.tsv"))$gene, rownames(object)))
 stopifnot(setequal(resumed$input_sample_id, object$sample_id), setequal(resumed$condition, object$condition))
 run("annotate")
 stopifnot(

@@ -96,7 +96,7 @@ try:
     source.obs["leiden"] = pd.Categorical(["a", "b"] * 10)
     source.obs["condition"] = ["control", "treated"] * 10
     source.obs["sample_id"] = ["donor_1", "donor_2"] * 10
-    source.obsm["X_umap"] = np.random.default_rng(12).normal(size=(20, 2))
+    source.obsm["umap"] = np.random.default_rng(12).normal(size=(20, 2))
     normalized = source.copy()
     normalized.X.data[:] = np.log1p(2.0)
     source.raw = normalized
@@ -108,10 +108,33 @@ try:
     detected = pd.read_csv(inspect / "tables/input_processing_detected.tsv", sep="\t")
     assert detected.loc[0, "raw_count_source"] == "X"
     resumed = ad.read_h5ad(inspect / "objects/processed_scanpy.h5ad")
+    exported = pd.read_csv(inspect / "tables/input_umap_coordinates.tsv", sep="\t")
+    assert list(exported.cell) == list(resumed.obs_names)
+    np.testing.assert_allclose(exported[["UMAP_1", "UMAP_2"]], source.obsm["umap"])
+    assert (inspect / "tables/dashboard_all_genes.tsv").is_file()
     assert np.all(resumed.layers["counts"].data == 2)
     assert np.allclose(resumed.raw.X.data, np.log1p(1e4 / 15))
     assert set(resumed.obs.condition) == {"control", "treated"}
     assert set(resumed.obs.input_sample_id) == {"donor_1", "donor_2"}
+    # A normalized X is valid only when a separate unnormalized count source exists.
+    sys.path.insert(0, str(pipeline.parent))
+    from scrna_pipeline_scanpy import read_one
+    row = next(pd.read_csv(manifest_path, sep="\t", keep_default_na=False).itertuples(index=False))
+    raw_counts = source.X.copy()
+    source.X = normalized.X.copy()
+    source.layers["raw_counts"] = raw_counts
+    source.write_h5ad(h5ad)
+    loaded, status = read_one(row, inspect / "figures")
+    assert status["raw_count_source"] == "layers['raw_counts']"
+    np.testing.assert_array_equal(loaded.X.toarray(), raw_counts.toarray())
+    del source.layers["raw_counts"]
+    source.write_h5ad(h5ad)
+    try:
+        read_one(row, inspect / "figures")
+    except SystemExit as error:
+        assert "raw integer-like counts" in str(error)
+    else:
+        raise AssertionError("Normalized-only input was accepted as counts")
     print("MULTI_MATRIX_SCANPY_HARMONY_AND_H5AD_OK")
 finally:
     shutil.rmtree(work, ignore_errors=True)
