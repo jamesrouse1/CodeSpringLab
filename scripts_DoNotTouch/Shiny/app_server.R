@@ -2305,52 +2305,39 @@ ui <- fluidPage(
     tags$meta(name = "viewport", content = "width=device-width, initial-scale=1"),
     tags$style(HTML("
       body {
-        background:
-          radial-gradient(circle at top left, rgba(64, 142, 255, 0.18), transparent 34%),
-          radial-gradient(circle at top right, rgba(24, 196, 140, 0.14), transparent 28%),
-          linear-gradient(180deg, #f4f7fb 0%, #edf2f7 100%);
-        color: #10233a;
-        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+        background: #f5f6fb;
+        color: #1d2338;
+        font-family: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
       }
       .container-fluid {
         max-width: 1600px;
         padding: 24px 28px 36px 28px;
       }
       .app-shell {
-        background: rgba(255, 255, 255, 0.72);
-        border: 1px solid rgba(255, 255, 255, 0.9);
-        box-shadow: 0 18px 45px rgba(30, 57, 90, 0.12);
-        backdrop-filter: blur(14px);
-        -webkit-backdrop-filter: blur(14px);
-        border-radius: 28px;
-        overflow: hidden;
+        background: white;
+        border: 1px solid #dfe4ef;
+        border-radius: 15px;
+        box-shadow: 0 1px 2px rgba(29, 35, 56, .05);
       }
       .hero {
         position: relative;
-        padding: 42px 40px 34px 40px;
-        background:
-          linear-gradient(135deg, rgba(8, 41, 84, 0.96) 0%, rgba(12, 69, 132, 0.92) 54%, rgba(20, 132, 107, 0.86) 100%);
+        padding: clamp(16px, 2vw, 28px);
+        border-radius: 14px 14px 0 0;
+        border-bottom: 1px solid #333959;
+        background: #181c32;
         color: white;
-      }
-      .hero:after {
-        content: '';
-        position: absolute;
-        inset: 0;
-        background:
-          radial-gradient(circle at 85% 18%, rgba(255,255,255,0.16), transparent 20%),
-          radial-gradient(circle at 18% 120%, rgba(255,255,255,0.10), transparent 24%);
-        pointer-events: none;
       }
       .hero-kicker {
         font-size: 14px;
         opacity: 0.88;
-        margin-bottom: 10px;
+        margin: 0;
       }
       .hero-title {
-        font-size: 40px;
-        line-height: 1.08;
-        font-weight: 800;
-        margin: 0 0 10px 0;
+        font-size: clamp(24px, 3vw, 34px);
+        line-height: 1.12;
+        font-weight: 700;
+        letter-spacing: -.035em;
+        margin: 0 0 6px;
       }
       .hero-subtitle {
         max-width: 880px;
@@ -2371,17 +2358,17 @@ ui <- fluidPage(
       .hero-logos {
         display: flex;
         align-items: center;
-        gap: 28px;
+        gap: 12px;
         flex-shrink: 0;
       }
       .hero-logo {
-        height: 168px;
+        height: clamp(46px, 6vw, 66px);
         width: auto;
         object-fit: contain;
         background: transparent !important;
         border: none !important;
         padding: 0;
-        border-radius: 0;
+        border-radius: 8px;
         box-shadow: none !important;
       }
       .main-tabs {
@@ -2399,7 +2386,7 @@ ui <- fluidPage(
       }
       .metric-grid {
         display: grid;
-        grid-template-columns: repeat(4, minmax(150px, 1fr));
+        grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr));
         gap: 14px;
         margin-bottom: 24px;
       }
@@ -2425,35 +2412,64 @@ ui <- fluidPage(
         margin: 5px 0;
       }
       .main-tabs > .tabbable > .nav-tabs {
-        border-bottom: none;
         display: flex;
         flex-wrap: wrap;
-        gap: 10px;
-        margin-bottom: 18px;
+        gap: 3px;
+        margin: 0 0 18px;
+        padding: 4px;
+        background: #f5f6fb;
+        border: 1px solid #dfe4ef;
+        border-radius: 10px;
       }
       .main-tabs > .tabbable > .nav-tabs > li {
         margin-bottom: 0;
       }
       .main-tabs > .tabbable > .nav-tabs > li > a {
+        margin: 0;
         border: none !important;
-        border-radius: 999px !important;
-        background: rgba(255,255,255,0.8);
-        color: #27425f !important;
-        font-weight: 700;
-        padding: 11px 18px;
-        box-shadow: 0 6px 16px rgba(28, 54, 88, 0.08);
-        transition: all 0.18s ease;
+        border-radius: 6px !important;
+        background: transparent;
+        color: #525d76 !important;
+        font-weight: 600;
+        padding: 9px 12px;
       }
       .main-tabs > .tabbable > .nav-tabs > li.active > a,
       .main-tabs > .tabbable > .nav-tabs > li.active > a:hover,
       .main-tabs > .tabbable > .nav-tabs > li.active > a:focus {
-        background: linear-gradient(135deg, #0f62c6, #19a974) !important;
-        color: white !important;
-        box-shadow: 0 10px 22px rgba(24, 95, 185, 0.28);
+        background: #edeeff !important;
+        color: #353799 !important;
+        box-shadow: inset 0 0 0 1px #d5d8fa;
       }
-      .main-tabs > .tabbable > .nav-tabs > li > a:hover {
-        background: rgba(240, 247, 255, 0.98) !important;
-        transform: translateY(-1px);
+      .main-tabs > .tabbable > .nav-tabs > li:not(.active) > a:hover {
+        background: #ebedf8 !important;
+      }
+      @media (min-width: 1000px) {
+        body > .container-fluid > .app-shell > .main-tabs {
+          display: grid;
+          grid-template-columns: clamp(170px, 16vw, 225px) minmax(0, 1fr);
+          align-items: start;
+          gap: 24px;
+        }
+        body > .container-fluid > .app-shell > .main-tabs > .tabbable { display: contents; }
+        body > .container-fluid > .app-shell > .main-tabs > .tabbable > .nav-tabs {
+          flex-direction: column;
+          margin: 0;
+          padding: 8px;
+          border: 1px solid #292e4c;
+          background: #252a45;
+        }
+        body > .container-fluid > .app-shell > .main-tabs > .tabbable > .nav-tabs > li > a {
+          color: #e1e5f8 !important;
+          background: transparent !important;
+        }
+        body > .container-fluid > .app-shell > .main-tabs > .tabbable > .nav-tabs > li:not(.active) > a:hover {
+          background: #363d61 !important;
+        }
+        body > .container-fluid > .app-shell > .main-tabs > .tabbable > .nav-tabs > li.active > a {
+          color: white !important;
+          background: #464bb0 !important;
+          box-shadow: none;
+        }
       }
       .tab-content .tabbable > .nav-tabs {
         border-bottom: none;
@@ -2502,21 +2518,17 @@ ui <- fluidPage(
       .row > .col-sm-3 > .well,
       .row > .col-md-4 > .well,
       .row > .col-md-3 > .well {
-        background: rgba(248, 251, 255, 0.96);
-        border: 1px solid rgba(197, 215, 236, 0.9);
-        border-radius: 22px;
-        padding: 20px 18px;
-        box-shadow: inset 0 1px 0 rgba(255,255,255,0.9);
+        background: #f5f6fb;
+        border: 1px solid #dfe4ef;
+        border-radius: 10px;
+        padding: 16px;
+        box-shadow: none;
       }
       .row > .col-sm-8,
       .row > .col-sm-9,
       .row > .col-md-8,
       .row > .col-md-9 {
-        background: rgba(255,255,255,0.86);
-        border: 1px solid rgba(214, 225, 238, 0.95);
-        border-radius: 22px;
-        padding: 20px 22px;
-        box-shadow: 0 10px 26px rgba(32, 56, 84, 0.08);
+        min-width: 0;
       }
       .form-control, .selectize-input, .selectize-control.single .selectize-input, textarea {
         border-radius: 14px !important;
@@ -2532,24 +2544,25 @@ ui <- fluidPage(
       }
       .control-label {
         font-size: 13px;
-        text-transform: uppercase;
-        letter-spacing: 0.08em;
-        color: #5a7088;
-        margin-bottom: 8px;
+        color: #35405f;
+        margin-bottom: 6px;
       }
       .btn, .btn-default, .btn-primary {
-        border: none !important;
-        border-radius: 14px !important;
-        background: linear-gradient(135deg, #0f62c6, #15936f) !important;
+        border: 1px solid #c7cde0 !important;
+        border-radius: 8px !important;
+        background: white !important;
+        color: #374358 !important;
+        font-weight: 600;
+        padding: 8px 12px;
+        box-shadow: none;
+      }
+      .btn-primary {
+        background: #4244bd !important;
+        border-color: #4244bd !important;
         color: white !important;
-        font-weight: 700;
-        padding: 10px 16px;
-        box-shadow: 0 10px 20px rgba(17, 94, 177, 0.22);
-        transition: transform 0.16s ease, box-shadow 0.16s ease;
       }
       .btn:hover {
-        transform: translateY(-1px);
-        box-shadow: 0 12px 24px rgba(17, 94, 177, 0.28);
+        filter: brightness(.95);
       }
       h4, h5 {
         color: #18314e;
@@ -2563,7 +2576,7 @@ ui <- fluidPage(
         overflow: hidden;
       }
       table.dataTable thead th {
-        background: #edf4fb !important;
+        background: #eff1fa !important;
         color: #304a66 !important;
       }
       table.dataTable thead th,
@@ -2600,7 +2613,7 @@ ui <- fluidPage(
         z-index: 10;
       }
       .table > thead > tr > th {
-        background: #edf4fb;
+        background: #eff1fa;
         color: #304a66;
         border-bottom: none;
         font-size: 14px;
@@ -2636,27 +2649,26 @@ ui <- fluidPage(
         padding: 10px 12px 18px 12px;
       }
       .main-tabs {
-        padding: 10px 12px 14px 12px;
+        padding: clamp(14px, 2vw, 28px);
       }
       .main-tabs > .tabbable > .nav-tabs {
-        margin-bottom: 8px;
+        margin-bottom: 18px;
       }
       .tab-content {
         padding-top: 0;
       }
+      .tab-pane > br:first-child { display: none; }
       .row > .col-sm-8,
       .row > .col-sm-9,
       .row > .col-md-8,
       .row > .col-md-9 {
-        padding: 10px 12px;
-        border-radius: 14px;
+        padding-top: 0;
       }
       .row > .col-sm-4 > .well,
       .row > .col-sm-3 > .well,
       .row > .col-md-4 > .well,
       .row > .col-md-3 > .well {
-        padding: 12px 12px;
-        border-radius: 14px;
+        padding: 14px;
       }
       iframe, img, embed {
         border-radius: 10px;
@@ -2837,10 +2849,11 @@ ui <- fluidPage(
       .col-md-9 {
         min-width: 0;
         max-width: 100%;
-        overflow-x: auto;
       }
       .shiny-html-output {
         max-width: 100%;
+      }
+      .shiny-html-output:has(> table) {
         overflow-x: auto;
       }
       .shiny-html-output > table,
@@ -2861,21 +2874,16 @@ ui <- fluidPage(
           padding: 12px;
         }
         .hero {
-          padding: 28px 22px;
-        }
-        .hero-title {
-          font-size: 32px;
-        }
-        .hero-topbar {
-          flex-direction: column;
-          align-items: flex-start;
+          padding: 16px;
         }
         .main-tabs {
           padding: 14px 12px 18px 12px;
         }
-        .metric-grid {
-          grid-template-columns: repeat(2, minmax(140px, 1fr));
-        }
+      }
+      @media (max-width: 540px) {
+        .hero-topbar { gap: 12px; align-items: flex-start; flex-direction: column; }
+        .hero-logos { gap: 8px; }
+        .hero-logo { height: 46px; }
       }
     ")),
     tags$script(HTML("
