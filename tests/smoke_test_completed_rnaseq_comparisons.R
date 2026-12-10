@@ -88,6 +88,11 @@ stopifnot(
 
 # Exercise the real reactive and export with opposing color and label cutoffs.
 shiny::testServer(app_env$server, {
+  session$setInputs(deg_compare_col = "treatment", deg_treatment = "Treated", deg_control = "Control")
+  mle_columns <- c("MLE_log2FoldChange", "MLE_lfcSE")
+  stopifnot(all(mle_columns %in% names(deg_raw_df())), !any(mle_columns %in% names(deg_df())),
+    all(c("log2FoldChange", "pvalue", "padj") %in% names(deg_df())))
+
   session$setInputs(main_tabs = "Plots", plot_subtab = "Volcano", plot_compare_col = "treatment",
                     plot_treatment = "Treated", plot_control = "Control", volcano_p_col = "padj",
                     volcano_p_cutoff = 0.05, volcano_lfc_cutoff = 1,
@@ -175,7 +180,6 @@ shiny::testServer(app_env$server, {
   stopifnot(file.exists(file.path(data_dir, "figures", "fixture_GSEA.png")))
   session$setInputs(main_tabs = "Differential Expression", deg_compare_col = "treatment",
                     deg_treatment = "Treated", deg_control = "Control")
-  stopifnot(grepl("maximum-likelihood", output$deg_effect_size_note$html, fixed = TRUE))
 })
 
 private_figures <- file.path(root, "private_exports")

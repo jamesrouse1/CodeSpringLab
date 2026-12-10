@@ -2077,7 +2077,6 @@ app_tabs <- list(
       ),
       mainPanel(
         uiOutput("deg_status_ui"),
-        uiOutput("deg_effect_size_note"),
         tags$div(
           style = "max-height: 620px; overflow-y: auto; overflow-x: auto;",
           table_widget("deg_table")
@@ -2843,11 +2842,9 @@ ui <- fluidPage(
       .rna-figure .shiny-plot-output img { display: block; max-width: 100%; height: auto; margin: auto; }
       .plot-export { display: grid; gap: 10px; padding: 12px 0; }
       .plot-export-actions { display: flex; flex-wrap: wrap; gap: 8px; }
-      .plot-export summary, .deg-effect-note summary { cursor: pointer; font-weight: 600; }
+      .plot-export summary { cursor: pointer; font-weight: 600; }
       .plot-export-settings { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(130px, 100%), 1fr)); gap: 10px; margin-top: 8px; }
       .plot-export-settings .form-group { width: 100%; margin: 0; }
-      .deg-effect-note { margin-bottom: 12px; }
-      .deg-effect-note p { margin: 6px 0; }
       .rna-file-actions summary { cursor: pointer; color: #215951; font-weight: 650; }
       .rna-file-actions[open] summary { margin-bottom: 6px; }
       .rna-file-actions .btn-xs { white-space: nowrap; margin: 2px 0; }
@@ -4170,18 +4167,7 @@ server <- function(input, output, session) {
     deg_df <- reactive({
       df <- deg_raw_df()
       if (is.null(df)) return(NULL)
-      df
-    })
-    output$deg_effect_size_note <- renderUI({
-      df <- deg_df()
-      if (!any(c("MLE_log2FoldChange", "MLE_lfcSE") %in% names(df))) return(NULL)
-      tags$details(class = "deg-effect-note",
-        tags$summary("Understanding fold change and uncertainty"),
-        tags$p(tags$strong("MLE log2 fold change"), " is the original maximum-likelihood estimate. ",
-               tags$strong("MLE SE"), " is its standard error and describes how uncertain that estimate is."),
-        tags$p(tags$strong("log2FoldChange"), " is the apeglm shrunken estimate, which stabilizes noisy effects. ",
-               tags$strong("lfcSE"), " is its posterior standard deviation. The Wald test and adjusted p-values come from the original DESeq2 model.")
-      )
+      df[, !names(df) %in% c("MLE_log2FoldChange", "MLE_lfcSE"), drop = FALSE]
     })
 
     plot_raw_df <- reactive({
