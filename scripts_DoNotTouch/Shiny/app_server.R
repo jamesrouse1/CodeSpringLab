@@ -2837,10 +2837,11 @@ ui <- fluidPage(
       .col-md-9 {
         min-width: 0;
         max-width: 100%;
-        overflow-x: auto;
       }
       .shiny-html-output {
         max-width: 100%;
+      }
+      .shiny-html-output:has(> table) {
         overflow-x: auto;
       }
       .shiny-html-output > table,
@@ -2873,9 +2874,7 @@ ui <- fluidPage(
         .main-tabs {
           padding: 14px 12px 18px 12px;
         }
-        .metric-grid {
-          grid-template-columns: repeat(2, minmax(140px, 1fr));
-        }
+        .metric-grid { grid-template-columns: repeat(auto-fit, minmax(min(140px, 100%), 1fr)); }
       }
     ")),
     tags$script(HTML("
