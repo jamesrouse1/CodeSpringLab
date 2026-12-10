@@ -108,12 +108,14 @@ def publish_dataset(root, name, sources):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--root", type=Path, default=Path(os.environ.get("CSL_EXAMPLE_DATA_ROOT", str(DEFAULT_ROOT))))
-    parser.add_argument("--source-root", type=Path, default=Path(__file__).resolve().parent / "test")
+    parser.add_argument("--root", type=Path, default=Path(os.environ.get("CSL_EXAMPLE_DATA_ROOT") or DEFAULT_ROOT))
+    parser.add_argument("--source-root", type=Path, help="Path to scripts_DoNotTouch/test from a checkout with the bulk FASTQs")
     parser.add_argument("--pbmc3k-source", type=Path, default=DEFAULT_PBMC3K)
     parser.add_argument("--datasets", choices=DATASETS, nargs="+", default=DATASETS)
     parser.add_argument("--verify-only", action="store_true", help="Check this account can read the published datasets")
     args = parser.parse_args()
+    if not args.verify_only and args.source_root is None and any(name in BULK_SOURCES for name in args.datasets):
+        parser.error("Publishing bulk examples requires --source-root with the FASTQs and design matrices. Use --verify-only to check published data.")
     root = args.root.expanduser()
     if not root.is_dir():
         parser.exit(1, f"Shared examples directory does not exist: {root}\n")

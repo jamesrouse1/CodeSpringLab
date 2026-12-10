@@ -1,5 +1,5 @@
 import config_store
-from example_data import example_directory
+from example_data import example_directory, show_example_directory
 import types
 import pandas as pd
 import os
@@ -284,11 +284,9 @@ def _maybe_launch_results_explorer_from_setup():
         print("Using saved design matrix path:")
         print(design_matrix)
     else:
-        example_design = example_directory("rna", "manifest")
         print("==================================")
         print("Copy the path to design_matrix.txt used for the visualizer:")
-        print("\033[91m"+"If you want to use our example dataset, use:"+"\x1b[0m")
-        print("\033[94m"+example_design+"\x1b[0m")
+        show_example_directory("rna", "manifest")
         design_matrix = input().strip()
         design_matrix = _design_matrix_path(design_matrix)
         design_matrix = os.path.abspath(os.path.expanduser(design_matrix)) if len(design_matrix) > 0 else design_matrix
@@ -608,8 +606,7 @@ def _prompt_design_matrix_for_new_rna_project(read_path_original, pairing):
     if design_mode in ["1", "manual", "m"]:
         print("==================================")
         print("Copy the path to design_matrix.txt or its folder:")
-        print(red+"If you want to use our example dataset, copy and paste this path below,"+reset)
-        print(example_directory("rna", "manifest"))
+        show_example_directory("rna", "manifest")
         design_path = _resolve_design_matrix_path(input())
         if not os.path.exists(design_path):
             raise FileNotFoundError("design_matrix.txt was not found at: "+design_path)
@@ -696,8 +693,7 @@ def filetransfer_Prep():
 
         print("==================================")
         print("Copy the path to your original read files folder:")
-        print(red+"If you want to use our example dataset, copy and paste this path below,"+reset)
-        print(example_directory("rna", "fastq"))
+        show_example_directory("rna", "fastq")
         read_path_original = os.path.abspath(os.path.expanduser(input().strip()))
 
         print("==================================")

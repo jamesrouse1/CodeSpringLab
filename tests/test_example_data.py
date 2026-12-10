@@ -1,5 +1,6 @@
 import gzip
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -27,30 +28,42 @@ class ExampleDataTest(unittest.TestCase):
         self.assertEqual(Path(example_data.DEFAULT_EXAMPLE_DATA_ROOT), root)
         self.assertEqual(stage_shared_examples.DEFAULT_ROOT, root)
 
-    def test_shared_examples_and_bundled_fallback_use_matching_design(self):
+    def test_shared_examples_require_all_manifest_reads(self):
         with tempfile.TemporaryDirectory() as root:
-            lab = Path(root) / "lab"
             shared = Path(root) / "shared"
-            with patch.object(example_data, "__file__", str(lab / "example_data.py")), patch.dict(
-                os.environ, {"CSL_EXAMPLE_DATA_ROOT": str(shared)}
-            ):
-                for assay, (directory, bundled_fastq, bundled_manifest) in example_data.DATASETS.items():
+            with patch.dict(os.environ, {"CSL_EXAMPLE_DATA_ROOT": str(shared)}):
+                for assay, (directory, reads_per_sample) in example_data.DATASETS.items():
                     with self.subTest(assay=assay):
-                        names = ["sample_R1.fastq.gz"] if assay == "chip" else [
-                            "sample_R1.fastq.gz", "sample_R2.fastq.gz"
-                        ]
-                        fallback = {"fastq": lab / "test" / bundled_fastq, "manifest": lab / "test" / bundled_manifest}
-                        preferred = {"fastq": shared / directory / "fastq", "manifest": shared / directory / "manifest"}
-                        write_example(fallback["fastq"], fallback["manifest"], names)
-                        self.assert_locations(assay, fallback)
-                        write_example(preferred["fastq"], preferred["manifest"], names)
-                        self.assert_locations(assay, preferred)
-                        (preferred["fastq"] / names[-1]).unlink()
-                        self.assert_locations(assay, fallback)
+                        fastq = shared / directory / "fastq"
+                        manifest = shared / directory / "manifest"
+                        names = [f"sample_R{read}.fastq.gz" for read in range(1, reads_per_sample + 1)]
+                        self.assertIsNone(example_data.example_directory(assay, "fastq"))
+                        write_example(fastq, manifest, names)
+                        self.assertEqual(example_data.example_directory(assay, "fastq"), str(fastq.resolve()) + os.sep)
+                        self.assertEqual(example_data.example_directory(assay, "manifest"), str(manifest.resolve()) + os.sep)
+                        (fastq / names[-1]).unlink()
+                        self.assertIsNone(example_data.example_directory(assay, "fastq"))
+                        self.assertIsNone(example_data.example_directory(assay, "manifest"))
 
-    def assert_locations(self, assay, paths):
-        for kind, directory in paths.items():
-            self.assertEqual(example_data.example_directory(assay, kind), str(directory.resolve()) + os.sep)
+    def test_paired_example_rejects_a_single_listed_read(self):
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"CSL_EXAMPLE_DATA_ROOT": root}):
+            example = Path(root) / "rnaseq"
+            write_example(example / "fastq", example / "manifest", ["sample_R1.fastq.gz"])
+            self.assertIsNone(example_data.example_directory("rna", "fastq"))
+
+    def test_bulk_publishing_requires_an_explicit_source_but_can_verify_without_one(self):
+        with tempfile.TemporaryDirectory() as root:
+            shared = Path(root) / "shared"
+            shared.mkdir()
+            source = Path(root) / "test"
+            write_example(source / "fastq", source / "manifest", ["sample_R1.fastq.gz", "sample_R2.fastq.gz"])
+            command = [sys.executable, stage_shared_examples.__file__, "--root", str(shared), "--datasets", "rnaseq"]
+            result = subprocess.run(command, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("requires --source-root", result.stderr)
+            subprocess.run(command + ["--source-root", str(source)], capture_output=True, check=True)
+            result = subprocess.run(command + ["--verify-only"], capture_output=True, text=True, check=True)
+            self.assertIn(f"Verified {shared / 'rnaseq'}", result.stdout)
 
     def test_publication_preserves_sources_and_refuses_different_data(self):
         with tempfile.TemporaryDirectory() as temporary:

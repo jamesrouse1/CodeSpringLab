@@ -1,5 +1,5 @@
 import config_store
-from example_data import example_directory
+from example_data import example_directory, show_example_directory
 import importlib
 import types
 import pandas as pd
@@ -260,8 +260,7 @@ def filetransfer_Prep():
         genome = genome_list[genome_index]
         print("==================================")
         print("Copy the path to your original read files folder:")
-        print("\033[91m"+"If you want to use our example dataset, copy and paste this path below,"+"\x1b[0m")
-        print(example_directory("atac", "fastq"))
+        show_example_directory("atac", "fastq")
         read_path_original = input()
         read_path_original = os.path.expanduser(read_path_original)
         print("==================================")
@@ -274,8 +273,7 @@ def filetransfer_Prep():
             print("Read files will be copied to "+res_dir+project_name+"/data/fastq/")
         print("==================================")
         print("Copy the path to design matrix folder (If it's in your home folder, type tilde sign ~):")
-        print("\033[91m"+"If you want to use our example dataset, copy and paste this path below,"+"\x1b[0m")
-        print(example_directory("atac", "manifest"))
+        show_example_directory("atac", "manifest")
         inpath_design = input()
         inpath_design = os.path.expanduser(inpath_design)
         print("==================================")

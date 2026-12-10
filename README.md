@@ -95,19 +95,21 @@ CodeSpringLab performs the analysis. CodeSpringApp provides the point-and-click 
 
 ## Shared example data
 
-The RNA-seq, ATAC-seq, and ChIP-seq notebooks look for example FASTQs and designs under `/grid/bsr/data/data/bsr_readable_data/example_data`. This folder also hosts the PBMC 3k matrix used by CodeSpringApp. Maintainers can publish these datasets from a checkout on the cluster. The script uses the same directory by default and verifies checksums before making a dataset visible.
+The RNA-seq, ATAC-seq, and ChIP-seq notebooks read example FASTQs and designs from `/grid/bsr/data/data/bsr_readable_data/example_data`. This folder also hosts the PBMC 3k matrix used by CodeSpringApp. The repository contains sample design fixtures, and the shared folder hosts the example reads. The notebooks show example paths when the shared files are accessible. Set `CSL_EXAMPLE_DATA_ROOT` in the server environment to use a different shared directory.
 
-```bash
-python3 scripts_DoNotTouch/stage_shared_examples.py
-```
-
-New dataset directories are readable and traversable by other users, and their files are writable by the owner. Verify access from a regular CodeSpring account before switching users to the shared data. This check reads each published file and uses the stored checksums, so it can run without the original example data.
+Verify dataset access from a regular CodeSpring account. The verification reads each published file and compares it with the stored checksum.
 
 ```bash
 python3 scripts_DoNotTouch/stage_shared_examples.py --verify-only
 ```
 
-Set `CSL_EXAMPLE_DATA_ROOT` in the server environment to select another directory. The script also accepts `--root`, `--source-root` for the bundled `scripts_DoNotTouch/test` directory from another checkout, and `--pbmc3k-source` for a different extracted PBMC 3k matrix folder. The two CUT&RUN datasets are hosted separately under `/grid/bsr/data/data/bsr_readable_data/CodeSpringFlow/examples`.
+To republish the bulk examples, a maintainer can supply `scripts_DoNotTouch/test` from an earlier checkout that contains the original FASTQs. The script verifies checksums before publishing each dataset and sets its files and directories readable to other users.
+
+```bash
+python3 scripts_DoNotTouch/stage_shared_examples.py --source-root /path/to/older/CodeSpringLab/scripts_DoNotTouch/test
+```
+
+The staging script also accepts `--root` for the destination and `--pbmc3k-source` for a different extracted PBMC 3k matrix folder. The two CUT&RUN datasets are hosted separately under `/grid/bsr/data/data/bsr_readable_data/CodeSpringFlow/examples`.
 
 ## Tests
 
