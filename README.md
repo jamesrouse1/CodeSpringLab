@@ -93,6 +93,22 @@ For the cleanest setup, keep both repositories next to each other in your home d
 
 CodeSpringLab performs the analysis. CodeSpringApp provides the point-and-click interface for setup, execution, monitoring, logs, and visualization.
 
+## Shared example data
+
+The RNA-seq, ATAC-seq, and ChIP-seq notebooks look for example FASTQs and designs under `/grid/bsr/data/data/bsr_readable_data/example_data`. This folder also hosts the PBMC 3k matrix used by CodeSpringApp. Maintainers can publish these datasets from a checkout on the cluster. The script uses the same directory by default and verifies checksums before making a dataset visible.
+
+```bash
+python3 scripts_DoNotTouch/stage_shared_examples.py
+```
+
+New dataset directories are readable and traversable by other users, and their files are writable by the owner. Verify access from a regular CodeSpring account before switching users to the shared data. This check reads each published file and uses the stored checksums, so it can run without the original example data.
+
+```bash
+python3 scripts_DoNotTouch/stage_shared_examples.py --verify-only
+```
+
+Set `CSL_EXAMPLE_DATA_ROOT` in the server environment to select another directory. The script also accepts `--root`, `--source-root` for the bundled `scripts_DoNotTouch/test` directory from another checkout, and `--pbmc3k-source` for a different extracted PBMC 3k matrix folder. The two CUT&RUN datasets are hosted separately under `/grid/bsr/data/data/bsr_readable_data/CodeSpringFlow/examples`.
+
 ## Tests
 
 Run the complete local smoke suite from the repository root:

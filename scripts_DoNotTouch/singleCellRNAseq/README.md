@@ -38,7 +38,9 @@ The CodeSpringApp **Use Example Dataset** control for scRNA-seq fills this
 shared human PBMC 3k matrix path, while leaving the results-storage location
 for the user to choose:
 
-`/grid/bsr/data/data/bsr_readable_data/references/scrna_example/pbmc3k/filtered_gene_bc_matrices/hg19`
+`/grid/bsr/data/data/bsr_readable_data/example_data/pbmc3k/filtered_gene_bc_matrices/hg19`
+
+CodeSpringApp also supports the earlier copy under `bsr_readable_data/references/scrna_example/pbmc3k`.
 
 It is a valid older 10x layout (`matrix.mtx`, `genes.tsv`, and `barcodes.tsv`);
 the workflow accepts both this format and newer `features.tsv` layouts. The

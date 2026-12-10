@@ -1,4 +1,5 @@
 import config_store
+from example_data import example_directory
 import importlib
 import types
 import pandas as pd
@@ -291,7 +292,7 @@ def filetransfer_Prep():
         print("==================================")
         print("Copy the path to your original read files folder:")
         print("\033[91m"+"If you want to use our example dataset, copy and paste this path below,"+"\x1b[0m")
-        print("../scripts_DoNotTouch/test/fastq_chip/")
+        print(example_directory("chip", "fastq"))
         read_path_original = input()
         read_path_original = os.path.expanduser(read_path_original)
         print("==================================")
@@ -305,7 +306,7 @@ def filetransfer_Prep():
         print("==================================")
         print("Copy the path to design matrix folder (If it's in your home folder, type tilde sign ~):")
         print("\033[91m"+"If you want to use our example dataset, copy and paste this path below,"+"\x1b[0m")
-        print("../scripts_DoNotTouch/test/manifest_chip/")
+        print(example_directory("chip", "manifest"))
         inpath_design = input()
         inpath_design = os.path.expanduser(inpath_design)
         print("==================================")
@@ -812,7 +813,7 @@ def macs2_PrepDirect():
                                default=res_dir+project_name+"/data/bowtie2/")
     inpath_design = _saved_or_prompt("inpath_design",
                                      "Specify the path to design_matrix.txt:",
-                                     example="../scripts_DoNotTouch/test/manifest_chip/")
+                                     example=example_directory("chip", "manifest"))
     _save_config_updates(genome=genome, pairing=pairing, out_dir_bowtie2=out_dir, inpath_design=inpath_design)
     return genome,pairing,_with_slash(out_dir),_with_slash(inpath_design)
 
@@ -896,7 +897,7 @@ def homer_PrepDirect():
                                default=res_dir+project_name+"/data/bowtie2/")
     inpath_design = _saved_or_prompt("inpath_design",
                                      "Specify the path to folder containing design_matrix.txt used for DE:",
-                                     example="../scripts_DoNotTouch/test/manifest_chip/")
+                                     example=example_directory("chip", "manifest"))
     _save_config_updates(genome=genome, out_dir_bowtie2=out_dir, inpath_design=inpath_design)
     return genome,_with_slash(out_dir),_with_slash(inpath_design)
 

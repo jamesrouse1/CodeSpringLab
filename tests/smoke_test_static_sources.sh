@@ -17,6 +17,8 @@ for path in sorted((root / "scripts_DoNotTouch").rglob("*.py")):
     ast.parse(path.read_text(), filename=str(path))
 PY
 
+PYTHONDONTWRITEBYTECODE=1 python3 "$repo_root/tests/test_example_data.py"
+
 # The CSHL module initializer reads optional shell variables such as
 # `enable_lmod`. Every runner that sources it must temporarily relax nounset so
 # jobs behave consistently for users with different login environments.
@@ -69,8 +71,8 @@ if grep -Fq 'table_widget("rna_overview_status")' "$repo_root/scripts_DoNotTouch
   exit 1
 fi
 grep -Fq 'actionButton("refresh_rna_results", "Refresh results"' "$repo_root/scripts_DoNotTouch/Shiny/app_server.R"
-grep -Fq '"log2-transformed DESeq2 normalized counts"' "$repo_root/scripts_DoNotTouch/Shiny/app_server.R"
-grep -Fq 'No DESeq2 normalized-counts file is available for PCA. Finish DESeq2, then click Refresh results.' "$repo_root/scripts_DoNotTouch/Shiny/app_server.R"
+grep -Fq '"Variance-stabilized counts"' "$repo_root/scripts_DoNotTouch/Shiny/app_server.R"
+grep -Fq 'PCA requires the counts from a completed DESeq2 run.' "$repo_root/scripts_DoNotTouch/Shiny/app_server.R"
 if grep -Fq '"featureCounts count matrix" = "counts"' "$repo_root/scripts_DoNotTouch/Shiny/app_server.R"; then
   echo "RNA-seq PCA must not offer raw featureCounts values" >&2
   exit 1
@@ -144,7 +146,6 @@ import sys
 
 root = pathlib.Path(sys.argv[1])
 manifest = root / "scripts_DoNotTouch/test/manifest_atac/design_matrix.txt"
-fastq_dir = root / "scripts_DoNotTouch/test/fastq_atac"
 with manifest.open(newline="") as handle:
     rows = list(csv.DictReader(handle, delimiter="\t"))
 
@@ -164,8 +165,10 @@ for row in rows:
         raise SystemExit("ATAC example condition and replicate values must be non-empty")
     condition_counts[condition] = condition_counts.get(condition, 0) + 1
     files = [item.strip() for item in row["filename"].split(",") if item.strip()]
-    if len(files) != 2 or not all((fastq_dir / item).is_file() for item in files):
-        raise SystemExit(f"ATAC example FASTQ pair does not resolve for {row['sample']}")
+    if len(set(files)) != 2 or len(files) != 2 or any(
+        pathlib.Path(item).name != item or not item.endswith(".fastq.gz") for item in files
+    ):
+        raise SystemExit(f"ATAC example design lacks two FASTQ filenames for {row['sample']}")
 
 if len(condition_counts) < 2 or any(count < 2 for count in condition_counts.values()):
     raise SystemExit("ATAC example needs at least two replicates in each comparison condition")
@@ -178,7 +181,6 @@ import sys
 
 root = pathlib.Path(sys.argv[1])
 manifest = root / "scripts_DoNotTouch/test/manifest_chip/design_matrix.txt"
-fastq_dir = root / "scripts_DoNotTouch/test/fastq_chip"
 with manifest.open(newline="") as handle:
     rows = list(csv.DictReader(handle, delimiter="\t"))
 
@@ -189,8 +191,11 @@ if len(targets) != 4 or len(inputs) != 1:
 shared_input = inputs[0]["sample"].strip()
 if not shared_input or any(row["control_sample"].strip() != shared_input for row in targets):
     raise SystemExit("Every ChIP example target must reference the one shared input library")
-if any(not (fastq_dir / row["filename"].strip()).is_file() for row in rows):
-    raise SystemExit("A ChIP example FASTQ named in the design matrix is missing")
+files = [row["filename"].strip() for row in rows]
+if len(set(files)) != len(files) or any(
+    pathlib.Path(item).name != item or not item.endswith(".fastq.gz") for item in files
+):
+    raise SystemExit("ChIP example design must specify one unique FASTQ filename per sample")
 PY
 
 grep -Fq 'volcano__cell_level_Wilcoxon__' "$repo_root/scripts_DoNotTouch/singleCellRNAseq/scrna_pipeline_seurat.R"

@@ -62,29 +62,42 @@ suffix <- paste0(comparison, "_vs_", reference, "(ref)")
 output <- function(prefix, ext) file.path(outpath, paste0(prefix, "_", suffix, ext))
 
 # VST uses the full dispersion trend and also works with fewer than 1000 genes.
-write_pca <- function(dataset, columns, prefix, suffix = "") {
-  transformed <- varianceStabilizingTransformation(dataset, blind = FALSE)
+write_pca <- function(transformed, columns, prefix, suffix = "") {
   for (col in columns) {
     coords <- plotPCA(transformed, intgroup = col, returnData = TRUE)
     variance <- 100 * attr(coords, "percentVar")
+    group_count <- length(unique(coords[[col]]))
+    colors <- c("#2563a6", "#c2413a", "#17806d", "#7950a6", "#9c6417", "#8f4967", "#527485", "#52525b")
+    if (group_count > length(colors)) colors <- c(colors, grDevices::hcl.colors(group_count - length(colors), "Dark 3"))
     fig <- ggplot(coords, aes(PC1, PC2, colour = .data[[col]])) +
       geom_point(size = 3) +
       geom_text_repel(aes(label = name), colour = "#334155", size = 3, seed = 8) +
-      scale_colour_viridis_d(end = .85) + coord_equal() +
+      scale_colour_manual(values = head(colors, group_count)) + coord_equal() +
       labs(title = "Sample variation", subtitle = sprintf("%d samples · variance-stabilized counts", nrow(coords)),
            x = sprintf("PC1 (%.1f%%)", variance[1]), y = sprintf("PC2 (%.1f%%)", variance[2]), colour = col) +
       theme_minimal(base_size = 12) + theme(panel.grid.minor = element_blank(), legend.position = "bottom")
     ggsave(file.path(outpath, paste0(prefix, col, suffix, ".png")), fig, width = 7, height = 5.5, dpi = 300)
   }
 }
-write_pca(dds, names(design_data)[varying], "pca_", paste0("_", suffix))
-if (identical(rownames(meta), rownames(design_data))) {
-  for (col in names(design_data)[varying]) {
-    file.copy(file.path(outpath, paste0("pca_", col, "_", suffix, ".png")),
-              file.path(outpath, paste0("pca_all_samples_", col, ".png")), overwrite = TRUE)
+save_pca_matrix <- function(transformed, path) {
+  staging <- tempfile(".pca-vst-", tmpdir = dirname(path))
+  on.exit(unlink(staging), add = TRUE)
+  saveRDS(assay(transformed), staging)
+  if (!file.rename(staging, path)) stop("Could not publish the PCA matrix: ", path)
+}
+contrast_vst <- varianceStabilizingTransformation(dds, blind = FALSE)
+save_pca_matrix(contrast_vst, output("pca_vst", ".rds"))
+write_pca(contrast_vst, names(design_data)[varying], "pca_", paste0("_", suffix))
+all_samples_vst <- tryCatch(
+  varianceStabilizingTransformation(make_dds(meta, ~1), blind = TRUE),
+  error = function(error) {
+    warning("Could not fit blind VST for all samples: ", conditionMessage(error))
+    if (identical(rownames(meta), colnames(contrast_vst))) contrast_vst else NULL
   }
-} else {
-  write_pca(make_dds(meta, ~1), names(meta)[vapply(meta, nlevels, integer(1)) > 1L], "pca_all_samples_")
+)
+if (!is.null(all_samples_vst)) {
+  save_pca_matrix(all_samples_vst, file.path(outpath, "pca_vst_all_samples.rds"))
+  write_pca(all_samples_vst, names(meta)[vapply(meta, nlevels, integer(1)) > 1L], "pca_all_samples_")
 }
 norm <- as.data.frame(counts(dds, normalized = TRUE), check.names = FALSE)
 write.table(data.frame(DESCRIPTION = "na", norm, check.names = FALSE), output("normalized_counts", ".txt"), sep = "\t", quote = FALSE, col.names = NA)
@@ -99,7 +112,8 @@ volcano <- ggplot(points, aes(log2FoldChange, score)) +
   geom_vline(xintercept = c(-1, 1), colour = "grey60", linetype = 2) +
   geom_point(aes(colour = group), alpha = .7, size = 1.3) +
   geom_text_repel(data = labels, aes(label = rownames(labels)), size = 3, seed = 8) +
-  scale_colour_manual(values = c(Down = "#21669a", Up = "#b74924", Other = "#acb6bc")) +
+  scale_colour_manual(values = c(Down = "#21669a", Up = "#b74924", Other = "#acb6bc"),
+                      breaks = c("Up", "Down")) +
   labs(title = paste(comparison, "vs", reference), subtitle = "Adjusted P < 0.05 and absolute log2 fold change ≥ 1",
        x = "Shrunken log2 fold change", y = "−log10 adjusted P", colour = NULL) +
   theme_minimal(base_size = 12) + theme(legend.position = "bottom", panel.grid.minor = element_blank())

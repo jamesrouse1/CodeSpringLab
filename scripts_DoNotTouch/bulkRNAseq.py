@@ -1,4 +1,5 @@
 import config_store
+from example_data import example_directory
 import types
 import pandas as pd
 import os
@@ -283,7 +284,7 @@ def _maybe_launch_results_explorer_from_setup():
         print("Using saved design matrix path:")
         print(design_matrix)
     else:
-        example_design = "../scripts_DoNotTouch/test/manifest/"
+        example_design = example_directory("rna", "manifest")
         print("==================================")
         print("Copy the path to design_matrix.txt used for the visualizer:")
         print("\033[91m"+"If you want to use our example dataset, use:"+"\x1b[0m")
@@ -608,7 +609,7 @@ def _prompt_design_matrix_for_new_rna_project(read_path_original, pairing):
         print("==================================")
         print("Copy the path to design_matrix.txt or its folder:")
         print(red+"If you want to use our example dataset, copy and paste this path below,"+reset)
-        print("../scripts_DoNotTouch/test/manifest/")
+        print(example_directory("rna", "manifest"))
         design_path = _resolve_design_matrix_path(input())
         if not os.path.exists(design_path):
             raise FileNotFoundError("design_matrix.txt was not found at: "+design_path)
@@ -696,7 +697,7 @@ def filetransfer_Prep():
         print("==================================")
         print("Copy the path to your original read files folder:")
         print(red+"If you want to use our example dataset, copy and paste this path below,"+reset)
-        print("../scripts_DoNotTouch/test/fastq/")
+        print(example_directory("rna", "fastq"))
         read_path_original = os.path.abspath(os.path.expanduser(input().strip()))
 
         print("==================================")
@@ -1537,7 +1538,7 @@ def deseq2_PrepDirect():
                                       default=res_dir+project_name+"/data/counts/")
     inpath_design = _saved_or_prompt("inpath_design",
                                      "Specify the path to folder containing design_matrix.txt used for DE:",
-                                     example="../scripts_DoNotTouch/test/manifest/")
+                                     example=example_directory("rna", "manifest"))
     _save_config_updates(outpath_counts=outpath_counts, inpath_design=inpath_design)
     return _with_slash(outpath_counts),_with_slash(inpath_design)
 
@@ -2523,7 +2524,7 @@ def gseapy_PrepDirect():
     if len(str(inpath_design).strip()) == 0:
         inpath_design = _saved_or_prompt("inpath_design",
                                          "Specify the path to folder containing design_matrix.txt used for DE:",
-                                         example="../scripts_DoNotTouch/test/manifest/",
+                                         example=example_directory("rna", "manifest"),
                                          normalize_dir=False)
     inpath_design = _as_config_dir(inpath_design)
 
@@ -2704,7 +2705,7 @@ def visualization_PrepDirect():
     
     inpath_design = _saved_or_prompt("inpath_design",
                                      "Specify the path to folder containing design_matrix.txt used for DE:",
-                                     example="../scripts_DoNotTouch/test/manifest/")
+                                     example=example_directory("rna", "manifest"))
     outpath = _saved_or_prompt("outpath_deseq2",
                                "Specify the path to folder containing DESeq2 results:",
                                default=res_dir+project_name+"/data/deseq2/")

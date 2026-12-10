@@ -26,6 +26,10 @@ local({
   results <- read.delim(file.path(root, "DEG_Treated_vs_Control(ref).txt"), row.names = 1)
   stopifnot(nrow(results) == length(gene), median(results[gene[1:40], "stat"]) > 0,
             median(results[gene[41:80], "stat"]) < 0, all(results[gene[1:80], "padj"] < .05))
+  all_vst <- readRDS(file.path(root, "pca_vst_all_samples.rds"))
+  contrast_vst <- readRDS(file.path(root, "pca_vst_Treated_vs_Control(ref).rds"))
+  stopifnot(identical(colnames(all_vst), rev(sample)), identical(dimnames(all_vst), dimnames(contrast_vst)),
+            is.numeric(all_vst), all(is.finite(all_vst)))
   stopifnot(run(transform(design, batch = ifelse(condition == "Control", "A", "B"))) != 0L,
             any(grepl("confounded", readLines(file.path(root, "run.log")))))
   design$sample[1] <- "missing"

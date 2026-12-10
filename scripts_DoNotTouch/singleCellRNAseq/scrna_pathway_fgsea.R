@@ -117,7 +117,10 @@ if (identical(species, "mouse")) {
 ranks <- sort(ranks, decreasing = TRUE)
 pathways <- fgsea::gmtPathways(gmt)
 if (!length(pathways)) stop("The selected pathway database contained no usable gene sets: ", library_name)
-result <- fgsea::fgseaMultilevel(pathways = pathways, stats = ranks, minSize = 15L, maxSize = 500L, eps = 0)
+# fgseaMultilevel permutes at random: seed it from the run's seed so reruns give the same p-values.
+seed <- suppressWarnings(as.integer(get("seed", "1234"))); if (is.na(seed)) seed <- 1234L
+set.seed(seed)
+result <- fgsea::fgseaMultilevel(pathways = pathways, stats = ranks, minSize = 15L, maxSize = 500L, eps = 0, nproc = 1)
 result <- as.data.frame(result)
 if ("leadingEdge" %in% names(result)) result$leadingEdge <- vapply(result$leadingEdge, paste, collapse = ";", character(1))
 result <- result[order(result$padj, -abs(result$NES), na.last = TRUE), , drop = FALSE]

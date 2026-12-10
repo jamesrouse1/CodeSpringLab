@@ -19,18 +19,21 @@ write.table(
   row.names = FALSE,
   quote = FALSE
 )
+write.table(data.frame(DESCRIPTION = "NA", S1 = c(4, 30, 20, 50), S2 = c(48, 5, 21, 10),
+                       row.names = LETTERS[1:4]),
+            file.path(data_dir, "deseq2", "normalized_counts_Treated_vs_Control(ref).txt"),
+            sep = "\t", col.names = NA, quote = FALSE)
+vst_fixture <- matrix(c(1, 4, 4, 6, 6, 1, 4.1, 2), ncol = 2L,
+                      dimnames = list(LETTERS[1:4], c("S1", "S2")))
+saveRDS(vst_fixture, file.path(data_dir, "deseq2", "pca_vst_all_samples.rds"))
 writeLines(
-  "DESCRIPTION\tS1\tS2",
-  file.path(data_dir, "deseq2", "normalized_counts_Treated_vs_Control(ref).txt")
-)
-writeLines(
-  c("gene\tbaseMean\tlog2FoldChange\tpvalue\tpadj",
-    "A\t30\t2\t0.001\t0.01", "B\t30\t-1\t0.01\t0.05",
-    "C\t30\t0.5\t0.0001\t0.002", "D\t30\t-3\t0.02\tNA"),
+  c("gene\tbaseMean\tlog2FoldChange\tpvalue\tpadj\tMLE_log2FoldChange\tMLE_lfcSE",
+    "A\t30\t2\t0.001\t0.01\t3\t1", "B\t30\t-1\t0.01\t0.05\t-2\t1",
+    "C\t30\t0.5\t0.0001\t0.002\t1\t0.5", "D\t30\t-3\t0.02\tNA\t-4\t0.5"),
   file.path(data_dir, "deseq2", "DEG_Treated_vs_Control(ref).txt")
 )
 writeLines(
-  "Term,NES,NOM p-val,FDR q-val",
+  c("Term,NES,NOM p-val,FDR q-val", "Pathway A,1.2,0.001,0.03", "Pathway B,-1.5,0.002,0.05"),
   file.path(data_dir, "gseapy", "Treated_vs_Control", "Hallmark", "report.gseapy.Hallmark.csv")
 )
 writeLines("synthetic STAR log", file.path(data_dir, "star", "S1", "S1_Log.final.out"))
@@ -72,7 +75,11 @@ ui_text <- paste(as.character(app_env$ui), collapse = "\n")
 server_text <- paste(deparse(body(app_env$server)), collapse = "\n")
 stopifnot(
   grepl("download_selected_rna_file", ui_text, fixed = TRUE),
-  grepl("download_volcano_png", ui_text, fixed = TRUE),
+  grepl("export_volcano_download", ui_text, fixed = TRUE),
+  grepl("export_heatmap_save", ui_text, fixed = TRUE),
+  grepl("export_pca_dpi", ui_text, fixed = TRUE),
+  grepl("Maximum pathways shown", ui_text, fixed = TRUE),
+  !grepl("pca_features", ui_text, fixed = TRUE),
   grepl("rna-trigger-file-download", ui_text, fixed = TRUE),
   grepl("validated_rna_result_file", server_text, fixed = TRUE),
   grepl("confirm_delete_rna_file", server_text, fixed = TRUE),
@@ -99,22 +106,41 @@ shiny::testServer(app_env$server, {
   stopifnot(identical(state$plot_df$gene_label[state$label_rows], "D"), nzchar(output$deg_volcano_plot$src))
   stopifnot(is.null(state$y_limits))
   session$setInputs(volcano_auto_y = FALSE, volcano_y_min = 0.5, volcano_y_max = 2.5,
-                    volcano_filename = "fixture_export", volcano_save_mode = "custom",
-                    volcano_save_width = 760, volcano_save_height = 640, volcano_save_res = 96)
+                    export_volcano_filename = "fixture_export", export_volcano_format = "png",
+                    export_volcano_width = 7.6, export_volcano_height = 6.4, export_volcano_dpi = 100)
   zoomed <- volcano_plot_state()
   stopifnot(identical(zoomed$y_limits, c(0.5, 2.5)), identical(zoomed$plot_df, state$plot_df),
             identical(zoomed$label_rows, state$label_rows), nzchar(output$deg_volcano_plot$src))
-  downloaded <- output$download_volcano_png
+  downloaded <- output$export_volcano_download
   stopifnot(identical(basename(downloaded), "fixture_export.png"))
   header <- file(downloaded, "rb")
   signature <- readBin(header, "raw", 8)
   seek(header, where = 16, origin = "start")
   dims <- readBin(header, integer(), 2, size = 4, endian = "big")
+  seek(header, where = 8, origin = "start")
+  dpi <- NULL
+  repeat {
+    chunk_size <- readBin(header, integer(), 1, size = 4, endian = "big")
+    if (!length(chunk_size)) break
+    chunk_type <- rawToChar(readBin(header, "raw", 4))
+    if (identical(chunk_type, "pHYs")) {
+      dots_per_meter <- readBin(header, integer(), 2, size = 4, endian = "big")
+      if (identical(readBin(header, integer(), 1, size = 1), 1L)) dpi <- dots_per_meter * .0254
+      break
+    }
+    seek(header, where = chunk_size + 4L, origin = "current")
+  }
   close(header)
   stopifnot(identical(signature, as.raw(c(137, 80, 78, 71, 13, 10, 26, 10))), identical(dims, c(760L, 640L)))
-  session$setInputs(save_volcano_btn = 1L)
-  export_path <- file.path(app_env$deseq2_result_dir(plot_effective_label_mode()), "fixture_export.png")
+  if (capabilities("cairo") || requireNamespace("ragg", quietly = TRUE)) {
+    stopifnot(length(dpi) == 2L, all(abs(dpi - 100) < .02))
+  }
+  session$setInputs(export_volcano_save = 1L)
+  export_path <- file.path(data_dir, "figures", "fixture_export.png")
   stopifnot(file.exists(export_path), identical(readBin(export_path, "raw", 8), as.raw(c(137, 80, 78, 71, 13, 10, 26, 10))))
+  stopifnot(identical(unname(tools::md5sum(downloaded)), unname(tools::md5sum(export_path))))
+  stopifnot(any(rna_result_files_state()$Tool == "Exported figures" & rna_result_files_state()$File == "fixture_export.png"))
+  session$setInputs(export_volcano_save = 2L)
   stopifnot(identical(unname(tools::md5sum(downloaded)), unname(tools::md5sum(export_path))))
   session$setInputs(volcano_y_max = 0.5)
   error <- tryCatch({ volcano_plot_state(); NULL }, validation = identity)
@@ -126,6 +152,53 @@ shiny::testServer(app_env$server, {
   stopifnot(inherits(error, "validation"), grepl("color p-value", conditionMessage(error), fixed = TRUE))
   session$setInputs(volcano_p_cutoff = 0.05, volcano_label_mode = "none")
   stopifnot(!length(volcano_plot_state()$label_rows))
+
+  session$setInputs(plot_subtab = "PCA", pca_color_col = "treatment", pca_label_samples = TRUE)
+  stopifnot(identical(pca_state()$mat, vst_fixture), identical(pca_state()$scale, "Variance-stabilized counts"),
+            nzchar(output$pca_plot$src))
+  session$setInputs(pca_source = unname(pca_files[[1]]))
+  stopifnot(identical(pca_state()$scale, "log2(normalized counts + 1)"))
+  session$setInputs(pca_source = "__all__")
+  session$setInputs(export_pca_format = "pdf", export_pca_filename = "fixture_PCA")
+  stopifnot(identical(rawToChar(readBin(output$export_pca_download, "raw", 4)), "%PDF"))
+  session$setInputs(export_pca_save = 1L)
+  stopifnot(file.exists(file.path(data_dir, "figures", "fixture_PCA.pdf")))
+  session$setInputs(plot_subtab = "Heatmap", heatmap_gene_mode = "manual", heatmap_genes = c("A", "B"),
+                    export_heatmap_filename = "fixture_heatmap")
+  stopifnot(nzchar(output$deg_heatmap_plot$src), basename(output$export_heatmap_download) == "fixture_heatmap.png")
+  session$setInputs(export_heatmap_save = 1L)
+  stopifnot(file.exists(file.path(data_dir, "figures", "fixture_heatmap.png")))
+  session$setInputs(main_tabs = "GSEA", gsea_compare_col = "treatment", gsea_treatment = "Treated",
+                    gsea_control = "Control", gsea_collection = "Hallmark", export_gsea_filename = "fixture_GSEA")
+  stopifnot(nrow(chart_pathways()) == 2L, basename(output$export_gsea_download) == "fixture_GSEA.png")
+  session$setInputs(export_gsea_save = 1L)
+  stopifnot(file.exists(file.path(data_dir, "figures", "fixture_GSEA.png")))
+  session$setInputs(main_tabs = "Differential Expression", deg_compare_col = "treatment",
+                    deg_treatment = "Treated", deg_control = "Control")
+  stopifnot(grepl("maximum-likelihood", output$deg_effect_size_note$html, fixed = TRUE))
+})
+
+private_figures <- file.path(root, "private_exports")
+cat(sprintf("\nplot_export_dir <- %s\n", deparse(private_figures)), file = config_path, append = TRUE)
+imported_app <- new.env(parent = globalenv())
+sys.source(file.path(repo_root, "scripts_DoNotTouch", "Shiny", "app_server.R"), envir = imported_app)
+shiny::testServer(imported_app$server, {
+  session$setInputs(main_tabs = "Plots", plot_subtab = "PCA", export_pca_filename = "imported_PCA")
+  session$setInputs(export_pca_save = 1L)
+  stopifnot(file.exists(file.path(private_figures, "imported_PCA.png")),
+            !file.exists(file.path(data_dir, "figures", "imported_PCA.png")))
+})
+
+notices <- character()
+app_env$showNotification <- function(ui, ...) notices <<- c(notices, as.character(ui))
+shiny::testServer(app_env$server, {
+  # The host can rebuild the embedded server within one browser session.
+  app_env$server(input, output, session)
+  session$setInputs(main_tabs = "Plots", plot_subtab = "PCA", export_pca_filename = "refreshed_PCA")
+  session$setInputs(export_pca_save = 1L)
+  stopifnot(file.exists(file.path(data_dir, "figures", "refreshed_PCA.png")),
+            sum(grepl("refreshed_PCA", notices, fixed = TRUE)) == 1L,
+            !any(grepl("already saved", notices, fixed = TRUE)))
 })
 
 cat("Native completed RNA-seq comparison fixture passed.\n")

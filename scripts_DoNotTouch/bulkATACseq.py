@@ -1,4 +1,5 @@
 import config_store
+from example_data import example_directory
 import importlib
 import types
 import pandas as pd
@@ -260,7 +261,7 @@ def filetransfer_Prep():
         print("==================================")
         print("Copy the path to your original read files folder:")
         print("\033[91m"+"If you want to use our example dataset, copy and paste this path below,"+"\x1b[0m")
-        print("../scripts_DoNotTouch/test/fastq_atac/")
+        print(example_directory("atac", "fastq"))
         read_path_original = input()
         read_path_original = os.path.expanduser(read_path_original)
         print("==================================")
@@ -274,7 +275,7 @@ def filetransfer_Prep():
         print("==================================")
         print("Copy the path to design matrix folder (If it's in your home folder, type tilde sign ~):")
         print("\033[91m"+"If you want to use our example dataset, copy and paste this path below,"+"\x1b[0m")
-        print("../scripts_DoNotTouch/test/manifest_atac/")
+        print(example_directory("atac", "manifest"))
         inpath_design = input()
         inpath_design = os.path.expanduser(inpath_design)
         print("==================================")
@@ -900,7 +901,7 @@ def diffbind_PrepDirect():
                                     default=res_dir+project_name+"/data/macs2/")
     inpath_design = _saved_or_prompt("inpath_design",
                                      "Specify the path to folder containing design_matrix.txt used for Differential Peaks:",
-                                     example="../scripts_DoNotTouch/test/manifest_atac/")
+                                     example=example_directory("atac", "manifest"))
     _save_config_updates(genome=genome, out_dir_bowtie2=out_dir, out_peak_macs2=outpath_peak, inpath_design=inpath_design)
     return genome,_with_slash(out_dir),_with_slash(outpath_peak),_with_slash(inpath_design)
 

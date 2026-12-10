@@ -33,6 +33,7 @@ data_dir <- normalizePath(
   winslash = "/",
   mustWork = FALSE
 )
+plot_export_dir <- config_value("plot_export_dir", "")
 fastqc_dir <- file.path(data_dir, "fastqc")
 fastqc_cutadapt_dir <- file.path(data_dir, "fastqc_cutadapt")
 design_matrix_path <- normalizePath(
@@ -419,6 +420,7 @@ rna_tool_label <- function(folder) {
     counts = "Count matrices",
     deseq2 = "DESeq2",
     deseq2_gene_name = "DESeq2 (gene names)",
+    figures = "Exported figures",
     gseapy = "GSEA",
     rsem = "RSEM",
     kallisto = "Kallisto",
@@ -1025,6 +1027,25 @@ download_filename <- function(prefix, ext = "csv") {
   paste0(clean_project, "_", clean_prefix, "_", format(Sys.Date(), "%Y%m%d"), ".", ext)
 }
 
+plot_export_controls <- function(id, size = NULL) {
+  prefix <- paste0("export_", id, "_")
+  div(class = "plot-export",
+      div(class = "plot-export-actions",
+          downloadButton(paste0(prefix, "download"), "Download"),
+          actionButton(paste0(prefix, "save"), "Save to server", icon = icon("save"))),
+      tags$details(
+        tags$summary("Export settings"),
+        div(class = "plot-export-settings",
+            selectInput(paste0(prefix, "format"), "Format", c("PNG" = "png", "PDF (vector)" = "pdf"), selectize = FALSE),
+            conditionalPanel(sprintf("input.%sformat !== 'pdf'", prefix),
+                numericInput(paste0(prefix, "dpi"), "PNG resolution (DPI)", value = 300, min = 72, max = 600, step = 1)),
+            if (!is.null(size)) numericInput(paste0(prefix, "width"), "Width (in)", value = size[[1]], min = 2, max = 24, step = .25),
+            if (!is.null(size)) numericInput(paste0(prefix, "height"), "Height (in)", value = size[[2]], min = 2, max = 24, step = .25),
+            textInput(paste0(prefix, "filename"), "Filename (optional)", placeholder = "Use plot name")
+        )
+      ))
+}
+
 safe_download_df <- function(expr, empty_message = "No data available.") {
   tryCatch({
     df <- force(expr)
@@ -1251,7 +1272,7 @@ pdf_canvas_block <- function(title, rel) {
     ),
     tags$p(id = status_id, style = "color: #9a3412;"),
     tags$script(HTML(render_js)),
-    tags$p(tags$a(href = rel, target = "_blank", "Open original PDF"))
+    tags$p(tags$a(href = rel, download = NA, "Download original PDF"))
   )
 }
 
@@ -1426,10 +1447,12 @@ expression_matrix_from_df <- function(df, sample_ids = samples) {
   mat
 }
 
-draw_pca_plot <- function(mat, metadata, color_col, include_values = character(0), label_samples = TRUE, top_features = 500L) {
+draw_pca_plot <- function(mat, metadata, color_col, include_values = character(0), label_samples = TRUE,
+                          scale_label = "Variance-stabilized counts") {
   validate(need(!is.null(mat) && ncol(mat) >= 2 && nrow(mat) >= 2, "PCA needs at least two samples and two variable genes/transcripts."))
   metadata <- metadata[match(colnames(mat), metadata$sample), , drop = FALSE]
-  keep <- !is.na(metadata$sample) & nzchar(metadata$sample)
+  metadata$sample <- colnames(mat)
+  keep <- rep(TRUE, nrow(metadata))
   color_values <- rep("Samples", nrow(metadata))
   if (nzchar(color_col) && color_col %in% colnames(metadata)) {
     color_values <- as.character(metadata[[color_col]])
@@ -1440,18 +1463,21 @@ draw_pca_plot <- function(mat, metadata, color_col, include_values = character(0
   } else {
     color_col <- "Samples"
   }
+  color_levels <- sort(unique(color_values))
+  colors <- c("#2563a6", "#c2413a", "#17806d", "#7950a6", "#9c6417", "#8f4967", "#527485", "#52525b")
+  if (length(color_levels) > length(colors)) {
+    colors <- c(colors, grDevices::hcl.colors(length(color_levels) - length(colors), "Dark 3"))
+  }
+  colors <- stats::setNames(head(colors, length(color_levels)), color_levels)
   mat <- mat[, keep, drop = FALSE]
   color_values <- color_values[keep]
   metadata <- metadata[keep, , drop = FALSE]
   validate(need(ncol(mat) >= 2, "Select at least two samples for PCA."))
-  log_mat <- log2(mat + 1)
-  variance <- apply(log_mat, 1, stats::var)
+  variance <- apply(mat, 1, stats::var)
   variable <- which(is.finite(variance) & variance > 0)
   validate(need(length(variable) >= 2L, "The selected samples need at least two variable features."))
-  ranked <- variable[order(-variance[variable], rownames(log_mat)[variable])]
-  if (top_features > 0L) ranked <- head(ranked, top_features)
-  log_mat <- log_mat[ranked, , drop = FALSE]
-  pca <- stats::prcomp(t(log_mat), center = TRUE, scale. = FALSE)
+  ranked <- head(variable[order(variance[variable], decreasing = TRUE)], 500L)
+  pca <- stats::prcomp(t(mat[ranked, , drop = FALSE]), center = TRUE, scale. = FALSE)
   var_pct <- round(100 * (pca$sdev^2 / sum(pca$sdev^2)), 1)
   plot_df <- data.frame(
     sample = rownames(pca$x),
@@ -1461,13 +1487,17 @@ draw_pca_plot <- function(mat, metadata, color_col, include_values = character(0
     stringsAsFactors = FALSE
   )
   title <- "Sample variation"
-  subtitle <- sprintf("%d samples · %s variable features · log2(normalized counts + 1)",
-                      ncol(log_mat), format(nrow(log_mat), big.mark = ","))
+  subtitle <- sprintf("%d samples · %d most variable features · %s", ncol(mat), length(ranked), scale_label)
+  # A two-sample PCA has only one nonzero component. Preserve a drawable
+  # panel at equal scale when the second component is effectively flat.
+  pc1_span <- diff(range(plot_df$PC1))
+  pc2_range <- range(plot_df$PC2)
+  pc2_limits <- if (diff(pc2_range) < 0.1 * pc1_span) mean(pc2_range) + c(-.05, .05) * pc1_span else NULL
   if (requireNamespace("ggplot2", quietly = TRUE)) {
     p <- ggplot2::ggplot(plot_df, ggplot2::aes(PC1, PC2, color = color_group)) +
       ggplot2::geom_point(size = 3.8, alpha = 0.9) +
-      ggplot2::scale_color_viridis_d(begin = .12, end = .82) +
-      ggplot2::coord_equal() +
+      ggplot2::scale_color_manual(values = colors) +
+      ggplot2::coord_equal(ylim = pc2_limits) +
       ggplot2::labs(
         title = title,
         subtitle = subtitle,
@@ -1483,7 +1513,7 @@ draw_pca_plot <- function(mat, metadata, color_col, include_values = character(0
         axis.text = ggplot2::element_text(color = "#334155"),
         legend.position = "right",
         legend.title = ggplot2::element_text(face = "bold"),
-        panel.grid.major = ggplot2::element_line(color = "#e6edf5", size = 0.3),
+        panel.grid.major = ggplot2::element_line(color = "#e6edf5", linewidth = 0.3),
         panel.grid.minor = ggplot2::element_blank()
       )
     if (isTRUE(label_samples)) {
@@ -1495,9 +1525,9 @@ draw_pca_plot <- function(mat, metadata, color_col, include_values = character(0
     }
     print(p)
   } else {
-    plot(plot_df$PC1, plot_df$PC2, pch = 19, col = as.integer(plot_df$color_group), xlab = sprintf("PC1 (%.1f%%)", var_pct[1]), ylab = sprintf("PC2 (%.1f%%)", var_pct[2]), main = title)
+    plot(plot_df$PC1, plot_df$PC2, pch = 19, col = colors[as.character(plot_df$color_group)], xlab = sprintf("PC1 (%.1f%%)", var_pct[1]), ylab = sprintf("PC2 (%.1f%%)", var_pct[2]), main = title, sub = subtitle)
     if (isTRUE(label_samples)) text(plot_df$PC1, plot_df$PC2, labels = plot_df$sample, pos = 3, cex = 0.8)
-    legend("topright", legend = levels(plot_df$color_group), col = seq_along(levels(plot_df$color_group)), pch = 19, bty = "n")
+    legend("topright", legend = levels(plot_df$color_group), col = colors[levels(plot_df$color_group)], pch = 19, bty = "n")
   }
 }
 
@@ -1534,6 +1564,21 @@ format_deg_table <- function(df) {
     }
   }
   out
+}
+
+vst_from_raw_counts <- function(df, sample_ids) {
+  if (!requireNamespace("DESeq2", quietly = TRUE) || !nrow(df)) return(NULL)
+  sample_ids <- intersect(sample_ids, names(df)[-1L])
+  if (length(sample_ids) < 2L || !all(vapply(df[sample_ids], is.numeric, logical(1)))) return(NULL)
+  counts <- as.matrix(df[, sample_ids, drop = FALSE])
+  genes <- trimws(as.character(df[[1]]))
+  if (anyNA(genes) || any(!nzchar(genes)) || any(!is.finite(counts) | counts < 0 | counts != floor(counts))) return(NULL)
+  counts <- rowsum(counts, genes, reorder = FALSE)
+  counts <- counts[rowSums(counts) >= 10, , drop = FALSE]
+  if (nrow(counts) < 2L || any(colSums(counts) == 0)) return(NULL)
+  metadata <- data.frame(row.names = colnames(counts))
+  dds <- DESeq2::DESeqDataSetFromMatrix(counts, metadata, ~1)
+  SummarizedExperiment::assay(DESeq2::varianceStabilizingTransformation(dds, blind = TRUE))
 }
 
 heatmap_theme_options <- function(style) {
@@ -1685,7 +1730,7 @@ draw_volcano_plot <- function(plot_df, label_rows, title, p_col, p_cutoff, lfc_c
       ggplot2::geom_point(alpha = as.numeric(value_or(point_alpha, 0.72)), size = as.numeric(value_or(point_size, 2.5))) +
       ggplot2::scale_color_manual(
         values = c("Down" = pal[["down"]], "Other" = pal[["nonsig"]], "Up" = pal[["up"]]),
-        breaks = c("Up", "Down", "Other")
+        breaks = c("Up", "Down")
       ) +
       ggplot2::labs(
         title = title,
@@ -1756,8 +1801,9 @@ draw_volcano_plot <- function(plot_df, label_rows, title, p_col, p_cutoff, lfc_c
     text(label_hits$log2FoldChange, label_hits$neg_log10_p, labels = label_hits$gene_label,
          pos = 3, cex = as.numeric(value_or(label_size, 2.5)), col = pal[["selected"]], xpd = if (is.null(y_limits)) NA else FALSE)
   }
-  legend("topright", legend = c("Up", "Down", "Other"),
-         col = c(pal[["up"]], pal[["down"]], pal[["nonsig"]]), pch = 16, bty = "n", text.col = theme$fg, cex = 0.85)
+  visible <- intersect(c("Up", "Down"), plot_df$status)
+  if (length(visible)) legend("topright", legend = visible,
+      col = pal[tolower(visible)], pch = 16, bty = "n", text.col = theme$fg, cex = 0.85)
 }
 
 make_enrichr_gene_lists <- function(df, p_col, p_cutoff, lfc_cutoff, gene_map = NULL) {
@@ -1983,7 +2029,7 @@ rna_files_tab <- tabPanel(
     sidebarPanel(
       width = 3,
       selectInput("rna_file_kind", "File type", choices = c("All types", "Tables", "Figures", "Reports", "Other"), selectize = FALSE),
-      selectInput("rna_file_tool", "Tool", choices = c("All tools" = "all", stats::setNames(sort(unique(rna_result_files$Tool)), sort(unique(rna_result_files$Tool)))), selected = "all", selectize = FALSE),
+      selectInput("rna_file_tool", "Tool", choices = c("All tools" = "all", "Exported figures", sort(setdiff(unique(rna_result_files$Tool), "Exported figures"))), selected = "all", selectize = FALSE),
       uiOutput("rna_file_sample_ui"),
       downloadButton("download_rna_file_catalog", "Download file catalog"),
       downloadButton("download_selected_rna_file", "Download selected file", style = "display:none;"),
@@ -2031,6 +2077,7 @@ app_tabs <- list(
       ),
       mainPanel(
         uiOutput("deg_status_ui"),
+        uiOutput("deg_effect_size_note"),
         tags$div(
           style = "max-height: 620px; overflow-y: auto; overflow-x: auto;",
           table_widget("deg_table")
@@ -2070,18 +2117,14 @@ app_tabs <- list(
         ),
         conditionalPanel(
           "input.plot_subtab == 'PCA'",
-          tags$div(class = "tiny-note", tags$strong("PCA values: "), "log2-transformed DESeq2 normalized counts"),
+          uiOutput("pca_source_ui"),
           selectInput(
             "pca_color_col",
             "Color by",
             choices = c("None" = "__none__", setNames(comparison_columns, comparison_columns)),
             selected = if ("treatment" %in% comparison_columns) "treatment" else "__none__", selectize = FALSE),
           uiOutput("pca_include_values_ui"),
-          uiOutput("pca_source_ui"),
-          selectInput("pca_features", "Features ranked by variance", choices = c("Top 500" = 500, "Top 1,000" = 1000, "All variable features" = 0), selectize = FALSE),
-          checkboxInput("pca_label_samples", "Label samples", value = TRUE),
-          numericInput("pca_plot_width", "Display width (px)", value = 800, min = 400, max = 2400, step = 50),
-          numericInput("pca_plot_height", "Display height (px)", value = 600, min = 300, max = 2400, step = 50)
+          checkboxInput("pca_label_samples", "Label samples", value = TRUE)
         ),
         conditionalPanel(
           "input.plot_subtab == 'Volcano'",
@@ -2137,22 +2180,7 @@ app_tabs <- list(
               "Font family",
               choices = c("Sans" = "sans", "Serif" = "serif", "Mono" = "mono"),
               selected = "sans", selectize = FALSE),
-            checkboxInput("volcano_show_grid", "Show grid", value = TRUE)),
-          tags$details(class = "volcano-options",
-            tags$summary("Display and export size"),
-            numericInput("volcano_plot_width", "Display width (px)", value = 800, min = 400, max = 2400, step = 50),
-            numericInput("volcano_plot_height", "Display height (px)", value = 600, min = 300, max = 2400, step = 50),
-            selectInput(
-              "volcano_save_mode",
-              "Saved image size",
-              choices = c("Match display" = "match", "High-res 2x" = "double", "High-res 3x" = "triple", "High-res 5x" = "quintuple", "Custom" = "custom"),
-              selected = "double", selectize = FALSE),
-            conditionalPanel(
-              "input.volcano_save_mode == 'custom'",
-              numericInput("volcano_save_width", "Custom saved width (px)", value = 1800, min = 600, max = 8000, step = 100),
-              numericInput("volcano_save_height", "Custom saved height (px)", value = 1400, min = 600, max = 8000, step = 100),
-              numericInput("volcano_save_res", "Custom saved DPI", value = 192, min = 72, max = 600, step = 10)
-            ))
+            checkboxInput("volcano_show_grid", "Show grid", value = TRUE))
         ),
         conditionalPanel(
           "input.plot_subtab == 'Heatmap'",
@@ -2221,34 +2249,22 @@ app_tabs <- list(
           checkboxInput("heatmap_show_col_names", "Show sample labels", value = TRUE),
           checkboxInput("heatmap_show_annotation_names", "Show annotation track labels", value = FALSE),
           selectInput("heatmap_distance", "Clustering distance", choices = c("Euclidean" = "euclidean", "Correlation" = "correlation", "Manhattan" = "manhattan"), selected = "euclidean", selectize = FALSE),
-          selectInput("heatmap_cluster_method", "Clustering method", choices = c("Complete" = "complete", "Average" = "average", "Single" = "single", "Ward D2" = "ward.D2"), selected = "complete", selectize = FALSE),
-          numericInput("heatmap_plot_width", "Display width (px)", value = 900, min = 400, max = 2400, step = 50),
-          numericInput("heatmap_plot_height", "Display height (px)", value = 700, min = 300, max = 2400, step = 50),
-          selectInput(
-            "heatmap_save_mode",
-            "Saved image size",
-            choices = c("Match display" = "match", "High-res 2x" = "double", "High-res 3x" = "triple", "High-res 5x" = "quintuple", "Custom" = "custom"),
-            selected = "double", selectize = FALSE),
-          conditionalPanel(
-            "input.heatmap_save_mode == 'custom'",
-            numericInput("heatmap_save_width", "Custom saved width (px)", value = 1800, min = 600, max = 8000, step = 100),
-            numericInput("heatmap_save_height", "Custom saved height (px)", value = 1400, min = 600, max = 8000, step = 100),
-            numericInput("heatmap_save_res", "Custom saved DPI", value = 96, min = 72, max = 600, step = 10)
-          )
+          selectInput("heatmap_cluster_method", "Clustering method", choices = c("Complete" = "complete", "Average" = "average", "Single" = "single", "Ward D2" = "ward.D2"), selected = "complete", selectize = FALSE)
         )
       ),
       mainPanel(
         uiOutput("plot_status_ui"),
         tabsetPanel(
           id = "plot_subtab",
-          tabPanel("PCA", plotOutput("pca_plot", height = "620px")),
+          tabPanel("PCA",
+            div(class = "rna-figure rna-figure-standard", plotOutput("pca_plot", height = "100%")),
+            if (deseq2_available) plot_export_controls("pca", c(8, 6))),
           tabPanel("Volcano",
-            div(class = "volcano-figure", plotOutput("deg_volcano_plot", height = "auto")),
-            if (nrow(completed_deseq_catalog)) div(class = "volcano-export",
-              textInput("volcano_filename", "PNG filename", value = "", placeholder = "Use comparison name"),
-              downloadButton("download_volcano_png", "Download PNG", class = "btn-primary"),
-              actionButton("save_volcano_btn", "Save to project", icon = icon("save")))),
-          tabPanel("Heatmap", textInput("heatmap_filename", "Filename", value = ""), actionButton("save_heatmap_btn", "Save heatmap"), plotOutput("deg_heatmap_plot", height = "700px"))
+            div(class = "rna-figure rna-figure-standard", plotOutput("deg_volcano_plot", height = "100%")),
+            if (nrow(completed_deseq_catalog)) plot_export_controls("volcano", c(8, 6))),
+          tabPanel("Heatmap",
+            div(class = "rna-figure rna-figure-heatmap", plotOutput("deg_heatmap_plot", height = "100%")),
+            if (nrow(completed_deseq_catalog)) plot_export_controls("heatmap", c(9, 7)))
         )
       )
     )
@@ -2274,8 +2290,9 @@ app_tabs <- list(
             h4("Pathway enrichment"),
             fluidRow(column(4, selectInput("gsea_chart_fdr", "Maximum FDR", c("0.05" = .05, "0.25" = .25, "All tested" = 1), selectize = FALSE)),
                      column(4, selectInput("gsea_chart_direction", "Enrichment", c("Both directions" = "both", "Positive NES" = "up", "Negative NES" = "down"), selectize = FALSE)),
-                     column(4, selectInput("gsea_chart_limit", "Pathways shown", c(10, 20, 30), selectize = FALSE))),
+                     column(4, selectInput("gsea_chart_limit", "Maximum pathways shown", c(10, 20, 30), selectize = FALSE))),
             uiOutput("gsea_chart_ui"),
+            conditionalPanel("output.gsea_chart_available", plot_export_controls("gsea")),
             uiOutput("gsea_summary_plots_ui"),
             tags$hr(),
             tabsetPanel(
@@ -2820,11 +2837,17 @@ ui <- fluidPage(
       .volcano-options { border-top: 1px solid #ccdbd8; padding: 10px 0; }
       .volcano-options summary { cursor: pointer; font-weight: 650; }
       .volcano-options[open] summary { margin-bottom: 12px; }
-      .volcano-figure { min-width: 0; padding: 8px; background: white; border: 1px solid #d2dfdd; border-radius: 12px; }
-      .volcano-figure .shiny-plot-output { min-height: 160px; }
-      .volcano-figure .shiny-plot-output img { display: block; max-width: 100%; height: auto; margin: auto; }
-      .volcano-export { display: flex; align-items: end; flex-wrap: wrap; gap: 10px; padding: 14px 0; }
-      .volcano-export .form-group { margin: 0; }
+      .rna-figure { min-width: 0; padding: 8px; background: white; border: 1px solid #d2dfdd; border-radius: 12px; }
+      .rna-figure-standard { height: clamp(350px, 58vh, 620px); }
+      .rna-figure-heatmap { height: clamp(400px, 64vh, 700px); }
+      .rna-figure .shiny-plot-output img { display: block; max-width: 100%; height: auto; margin: auto; }
+      .plot-export { display: grid; gap: 10px; padding: 12px 0; }
+      .plot-export-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+      .plot-export summary, .deg-effect-note summary { cursor: pointer; font-weight: 600; }
+      .plot-export-settings { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(130px, 100%), 1fr)); gap: 10px; margin-top: 8px; }
+      .plot-export-settings .form-group { width: 100%; margin: 0; }
+      .deg-effect-note { margin-bottom: 12px; }
+      .deg-effect-note p { margin: 6px 0; }
       .rna-file-actions summary { cursor: pointer; color: #215951; font-weight: 650; }
       .rna-file-actions[open] summary { margin-bottom: 6px; }
       .rna-file-actions .btn-xs { white-space: nowrap; margin: 2px 0; }
@@ -2927,10 +2950,106 @@ ui <- fluidPage(
 )
 
 server <- function(input, output, session) {
+  # The embedded viewer is rebuilt when the project changes or results refresh.
+  # Dispose the previous viewer's input handlers before reusing their IDs.
+  if (is.function(session$userData$csl_stop_rna_viewer)) session$userData$csl_stop_rna_viewer()
+  observers <- list()
+  session$userData$csl_stop_rna_viewer <- function() {
+    for (observer in observers) observer$destroy()
+    observers <<- list()
+  }
+  track_observer <- function(observer) {
+    observers[[length(observers) + 1L]] <<- observer
+    invisible(observer)
+  }
+  observe <- function(...) {
+    caller <- parent.frame()
+    track_observer(shiny::observe(..., env = caller))
+  }
+  observeEvent <- function(...) {
+    caller <- parent.frame()
+    track_observer(shiny::observeEvent(..., event.env = caller, handler.env = caller))
+  }
   gtf_cache <- reactiveValues(mouse = NULL, human = NULL, maize = NULL)
   rna_result_files_state <- reactiveVal(rna_result_files)
   selected_rna_download_path <- reactiveVal("")
   pending_rna_delete_path <- reactiveVal("")
+
+  register_plot_export <- function(id, draw, default_name, default_size) {
+    prefix <- paste0("export_", id, "_")
+    settings <- function() {
+      format <- value_or(input[[paste0(prefix, "format")]], "png")
+      validate(need(format %in% c("png", "pdf"), "Choose PNG or PDF."))
+      defaults <- default_size()
+      width <- value_or(input[[paste0(prefix, "width")]], defaults[[1]])
+      height <- value_or(input[[paste0(prefix, "height")]], defaults[[2]])
+      dpi <- value_or(input[[paste0(prefix, "dpi")]], 300)
+      validate(need(all(is.finite(c(width, height))) && all(c(width, height) >= 2 & c(width, height) <= 24),
+                    "Choose a width and height from 2 to 24 inches."))
+      if (identical(format, "png")) {
+        validate(need(is.finite(dpi) && dpi >= 72 && dpi <= 600, "Choose a PNG resolution from 72 to 600 DPI."),
+                 need(width * height * dpi^2 <= 45e6, "Reduce the PNG size or resolution, or choose PDF."))
+      }
+      list(format = format, width = width, height = height, dpi = dpi)
+    }
+    filename <- function() {
+      format <- settings()$format
+      custom <- sanitize_filename(input[[paste0(prefix, "filename")]])
+      custom <- sub("\\.(png|pdf)$", "", custom, ignore.case = TRUE)
+      custom <- substr(sub("^\\.+", "", custom), 1L, 140L)
+      if (!nzchar(custom)) return(download_filename(default_name(), format))
+      paste0(custom, ".", format)
+    }
+    write_plot <- function(path) {
+      options <- settings()
+      if (identical(options$format, "pdf")) {
+        pdf_device <- if (capabilities("cairo")) grDevices::cairo_pdf else grDevices::pdf
+        pdf_device(path, width = options$width, height = options$height)
+      } else if (capabilities("cairo")) {
+        grDevices::png(path, width = options$width, height = options$height, units = "in", res = options$dpi, type = "cairo")
+      } else if (requireNamespace("ragg", quietly = TRUE)) {
+        ragg::agg_png(path, width = options$width, height = options$height, units = "in", res = options$dpi)
+      } else {
+        grDevices::png(path, width = options$width, height = options$height, units = "in", res = options$dpi)
+      }
+      device <- grDevices::dev.cur()
+      on.exit(grDevices::dev.off(device), add = TRUE)
+      draw()
+    }
+    output[[paste0(prefix, "download")]] <- downloadHandler(filename = filename, content = write_plot)
+    observeEvent(input[[paste0(prefix, "save")]], {
+      tryCatch({
+        root <- normalizePath(data_dir, winslash = "/", mustWork = TRUE)
+        separate_folder <- nzchar(plot_export_dir)
+        project_folder <- file.path(root, "figures")
+        folder <- if (separate_folder) path.expand(plot_export_dir) else project_folder
+        if (!startsWith(folder, "/")) stop("Choose an absolute path for the server export folder.")
+        dir.create(folder, recursive = TRUE, showWarnings = FALSE, mode = if (separate_folder) "0700" else "0777")
+        if (!dir.exists(folder)) stop("Could not open the figure export folder.")
+        folder <- normalizePath(folder, winslash = "/", mustWork = TRUE)
+        inside_results <- identical(folder, root) || startsWith(folder, paste0(root, "/"))
+        if ((separate_folder && inside_results) || (!separate_folder && !identical(folder, project_folder))) {
+          stop("Could not open the project's figures folder.")
+        }
+        path <- file.path(folder, filename())
+        if (file.exists(path)) stop("A figure with this name is already saved. Choose another filename in Export settings.")
+        staging <- tempfile(".figure-", tmpdir = folder)
+        tryCatch({
+          write_plot(staging)
+          if (!suppressWarnings(file.link(staging, path))) {
+            stop("Could not save this figure. Check permissions or choose another filename.")
+          }
+        }, finally = unlink(staging))
+        if (!separate_folder) rna_result_files_state(rna_result_file_catalog(sample_ids = samples))
+        display_path <- if (separate_folder) path else file.path("figures", basename(path))
+        showNotification(paste("Saved to", display_path), type = "message")
+      }, error = function(error) {
+        message <- conditionMessage(error)
+        if (!nzchar(message)) message <- "Open a plot with results before saving."
+        showNotification(message, type = "error")
+      })
+    }, ignoreInit = TRUE)
+  }
 
   validated_rna_result_file <- function(path, must_exist = TRUE) {
     path <- trimws(as.character(value_or(path, ""))[1])
@@ -4053,6 +4172,17 @@ server <- function(input, output, session) {
       if (is.null(df)) return(NULL)
       df
     })
+    output$deg_effect_size_note <- renderUI({
+      df <- deg_df()
+      if (!any(c("MLE_log2FoldChange", "MLE_lfcSE") %in% names(df))) return(NULL)
+      tags$details(class = "deg-effect-note",
+        tags$summary("Understanding fold change and uncertainty"),
+        tags$p(tags$strong("MLE log2 fold change"), " is the original maximum-likelihood estimate. ",
+               tags$strong("MLE SE"), " is its standard error and describes how uncertain that estimate is."),
+        tags$p(tags$strong("log2FoldChange"), " is the apeglm shrunken estimate, which stabilizes noisy effects. ",
+               tags$strong("lfcSE"), " is its posterior standard deviation. The Wald test and adjusted p-values come from the original DESeq2 model.")
+      )
+    })
 
     plot_raw_df <- reactive({
       req(input$plot_compare_col)
@@ -4119,7 +4249,11 @@ server <- function(input, output, session) {
         return(status_box("Differential expression outputs have not been generated yet.", "warning"))
       }
       if (identical(value_or(input$plot_subtab, "PCA"), "PCA")) {
-        return(status_box("PCA uses all selected samples by default. Use the metadata controls to color and optionally filter samples.", "info"))
+        pca <- pca_state()
+        if (!identical(pca$scale, "Variance-stabilized counts")) {
+          return(status_box("This older result has no usable variance-stabilized or raw counts. PCA uses log2-transformed normalized counts.", "info"))
+        }
+        return(NULL)
       }
       req(input$plot_compare_col)
       if (identical(input$plot_compare_col, "NA")) {
@@ -4205,36 +4339,59 @@ server <- function(input, output, session) {
       files <- list.files(root, pattern = "^normalized_counts_.*\\.txt$", full.names = TRUE)
       labels <- sub("^normalized_counts_", "", tools::file_path_sans_ext(basename(files)))
       if (!length(files)) return(character())
-      stats::setNames(files, paste(labels, mode, sep = " · "))
+      label_mode <- if (identical(mode, "gene_id")) "Gene ID" else "Gene name"
+      stats::setNames(files, paste(gsub("_", " ", labels, fixed = TRUE), label_mode, sep = " · "))
     }), use.names = TRUE)
+    all_vst_paths <- file.path(deseq2_output_dirs, "pca_vst_all_samples.rds")
+    pca_raw_available <- count_matrix_available && requireNamespace("DESeq2", quietly = TRUE)
+    pca_choices <- c(if (any(file.exists(all_vst_paths)) || pca_raw_available) c("All samples" = "__all__"), pca_files)
     output$pca_source_ui <- renderUI({
-      if (!length(pca_files)) return(NULL)
-      selectInput("pca_source", "Count matrix for PCA", choices = pca_files, selectize = FALSE)
+      if (length(pca_choices) < 2L) return(NULL)
+      selectInput("pca_source", "Samples", choices = pca_choices, selectize = FALSE)
     })
-    pca_source_df <- reactive({
-      path <- req(input$pca_source)
-      req(path %in% pca_files)
-      read_normalized_counts(path)
+    pca_raw_vst <- reactive({
+      if (!pca_raw_available) return(NULL)
+      tryCatch(vst_from_raw_counts(count_matrix_df, samples), error = function(e) NULL)
     })
-    output$pca_plot <- renderPlot({
-      df <- pca_source_df()
-      validate(need(!is.null(df), "No DESeq2 normalized-counts file is available for PCA. Finish DESeq2, then click Refresh results."))
-      mat <- expression_matrix_from_df(df, samples)
+    pca_state <- reactive({
+      validate(need(length(pca_choices) > 0L, "PCA requires the counts from a completed DESeq2 run."))
+      path <- value_or(input$pca_source, unname(pca_choices[[1]]))
+      req(path %in% pca_choices)
+      all_samples <- identical(path, "__all__")
+      vst_paths <- if (all_samples) all_vst_paths else {
+        file.path(dirname(path), paste0(sub("^normalized_counts_", "pca_vst_", tools::file_path_sans_ext(basename(path))), ".rds"))
+      }
+      vsts <- vst_paths[file.exists(vst_paths)]
+      vst <- if (length(vsts)) tryCatch(readRDS(vsts[[1]]), error = function(e) NULL) else NULL
+      if (!is.matrix(vst) || !is.numeric(vst) || any(!is.finite(vst))) vst <- pca_raw_vst()
+      norm <- if (all_samples) NULL else read_normalized_counts(path)
+      selected_samples <- if (all_samples) samples else intersect(samples, names(norm))
+      if (!is.null(vst) && length(intersect(selected_samples, colnames(vst))) >= 2L) {
+        return(list(mat = vst[, intersect(selected_samples, colnames(vst)), drop = FALSE], scale = "Variance-stabilized counts"))
+      }
+      validate(need(!all_samples, "Variance stabilization is unavailable for all samples. Select a completed comparison."))
+      mat <- expression_matrix_from_df(norm, samples)
+      validate(need(!is.null(mat), "Select a completed comparison with normalized counts for at least two samples."))
+      list(mat = log2(mat + 1), scale = "log2(normalized counts + 1)")
+    })
+    draw_current_pca <- function() {
+      pca <- pca_state()
       color_col <- value_or(input$pca_color_col, "__none__")
       if (identical(color_col, "__none__")) color_col <- ""
       draw_pca_plot(
-        mat,
+        pca$mat,
         metadata = design_df,
         color_col = color_col,
         include_values = value_or(input$pca_include_values, character(0)),
         label_samples = isTRUE(input$pca_label_samples),
-        top_features = as.integer(value_or(input$pca_features, 500L))
+        scale_label = pca$scale
       )
-    }, width = function() {
-      as.numeric(value_or(input$pca_plot_width, 900))
-    }, height = function() {
-      as.numeric(value_or(input$pca_plot_height, 700))
-    })
+    }
+    output$pca_plot <- renderPlot(draw_current_pca(), res = 96)
+    register_plot_export("pca", draw_current_pca, function() {
+      path <- value_or(input$pca_source, pca_choices[[1]])
+      if (identical(path, "__all__")) "PCA_all_samples" else sub("^normalized_counts", "PCA", tools::file_path_sans_ext(basename(path)))
+    }, function() c(8, 6))
 
     observe({
       req(identical(input$main_tabs, "Differential Expression"))
@@ -4259,7 +4416,7 @@ server <- function(input, output, session) {
         }
         gene_lists <- make_enrichr_gene_lists(
           df,
-          p_col = input$deg_p_col,
+          p_col = value_or(input$deg_p_col, "padj"),
           p_cutoff = value_or(input$deg_p_cutoff, 0.05),
           lfc_cutoff = value_or(input$deg_lfc_cutoff, 0),
           gene_map = gene_map
@@ -4349,59 +4506,12 @@ server <- function(input, output, session) {
       )
     }
 
-    output$deg_volcano_plot <- renderPlot({
-      render_current_volcano(volcano_plot_state())
-    }, width = function() {
-      as.numeric(value_or(input$volcano_plot_width, 900))
-    }, height = function() {
-      as.numeric(value_or(input$volcano_plot_height, 700))
-    })
-
-    volcano_png_filename <- function() {
-      label_suffix <- if (identical(plot_effective_label_mode(), "gene_name")) "gene_name" else "gene_id"
-      default_name <- sprintf(
-        "volcano_%s_%s_vs_%s_%s.png",
-        value_or(input$plot_compare_col, "comparison"),
-        value_or(input$plot_treatment, "treatment"),
-        value_or(input$plot_control, "control"),
-        label_suffix
-      )
-      filename <- sanitize_filename(input$volcano_filename)
-      if (!nzchar(filename)) filename <- sanitize_filename(default_name)
-      if (!grepl("\\.png$", filename, ignore.case = TRUE)) filename <- paste0(filename, ".png")
-      filename
-    }
-
-    write_volcano_png <- function(out_path) {
-      vp <- volcano_plot_state()
-      display_width <- as.numeric(value_or(input$volcano_plot_width, 900))
-      display_height <- as.numeric(value_or(input$volcano_plot_height, 700))
-      save_mode <- value_or(input$volcano_save_mode, "double")
-      save_scale <- if (identical(save_mode, "quintuple")) 5 else if (identical(save_mode, "triple")) 3 else if (identical(save_mode, "double")) 2 else 1
-      save_width <- display_width * save_scale
-      save_height <- display_height * save_scale
-      save_res <- 96 * save_scale
-      if (identical(save_mode, "custom")) {
-        save_width <- as.numeric(value_or(input$volcano_save_width, 1800))
-        save_height <- as.numeric(value_or(input$volcano_save_height, 1400))
-        save_res <- as.numeric(value_or(input$volcano_save_res, 192))
-      }
-      png(out_path, width = save_width, height = save_height, units = "px", res = save_res)
-      tryCatch(render_current_volcano(vp), finally = dev.off())
-    }
-
-    output$download_volcano_png <- downloadHandler(
-      filename = volcano_png_filename,
-      content = write_volcano_png,
-      contentType = "image/png"
-    )
-
-    observeEvent(input$save_volcano_btn, {
-      out_path <- file.path(deseq2_result_dir(plot_effective_label_mode()), volcano_png_filename())
-      dir.create(dirname(out_path), recursive = TRUE, showWarnings = FALSE)
-      write_volcano_png(out_path)
-      showNotification(sprintf("Saved volcano plot to %s", out_path), type = "message", duration = 6)
-    })
+    draw_current_volcano <- function() render_current_volcano(volcano_plot_state())
+    output$deg_volcano_plot <- renderPlot(draw_current_volcano(), res = 96)
+    register_plot_export("volcano", draw_current_volcano, function() {
+      paste("volcano", input$plot_compare_col, input$plot_treatment, "vs", input$plot_control,
+            plot_effective_label_mode(), sep = "_")
+    }, function() c(8, 6))
 
     heatmap_selected_genes <- reactive({
       if (identical(input$heatmap_gene_mode, "manual")) {
@@ -4522,15 +4632,15 @@ server <- function(input, output, session) {
       list(mat = mat, ann_col = ann_col)
     })
 
-    output$deg_heatmap_plot <- renderPlot({
+    draw_current_heatmap <- function() {
       hp <- heatmap_plot_state()
       heatmap_theme <- value_or(input$heatmap_theme, "publication")
       hm_colors <- heatmap_palette_colors(input$heatmap_palette, heatmap_theme)
       pheatmap::pheatmap(
         hp$mat,
         annotation_col = hp$ann_col,
-        cluster_rows = isTRUE(input$heatmap_cluster_rows),
-        cluster_cols = isTRUE(input$heatmap_cluster_cols),
+        cluster_rows = isTRUE(input$heatmap_cluster_rows) && nrow(hp$mat) > 1L,
+        cluster_cols = isTRUE(input$heatmap_cluster_cols) && ncol(hp$mat) > 1L,
         scale = "none",
         fontsize = as.numeric(value_or(input$heatmap_col_font_size, 10)),
         fontsize_row = as.numeric(value_or(input$heatmap_row_font_size, 9)),
@@ -4547,72 +4657,12 @@ server <- function(input, output, session) {
         color = hm_colors,
         breaks = heatmap_color_breaks(hp$mat, hm_colors)
       )
-    }, width = function() {
-      as.numeric(value_or(input$heatmap_plot_width, 900))
-    }, height = function() {
-      as.numeric(value_or(input$heatmap_plot_height, 700))
-    })
-
-    observeEvent(input$save_heatmap_btn, {
-      hp <- heatmap_plot_state()
-      label_suffix <- if (identical(plot_effective_label_mode(), "gene_name")) "gene_name" else "gene_id"
-      default_name <- sprintf(
-        "heatmap_%s_%s_vs_%s_%s.png",
-        value_or(input$plot_compare_col, "comparison"),
-        value_or(input$plot_treatment, "treatment"),
-        value_or(input$plot_control, "control"),
-        label_suffix
-      )
-      filename <- sanitize_filename(input$heatmap_filename)
-      if (!nzchar(filename)) filename <- default_name
-      if (!grepl("\\.png$", filename, ignore.case = TRUE)) filename <- paste0(filename, ".png")
-      out_path <- file.path(deseq2_result_dir(plot_effective_label_mode()), filename)
-      dir.create(dirname(out_path), recursive = TRUE, showWarnings = FALSE)
-      display_width <- as.numeric(value_or(input$heatmap_plot_width, 900))
-      display_height <- as.numeric(value_or(input$heatmap_plot_height, 700))
-      save_mode <- value_or(input$heatmap_save_mode, "double")
-      save_scale <- if (identical(save_mode, "quintuple")) 5 else if (identical(save_mode, "triple")) 3 else if (identical(save_mode, "double")) 2 else 1
-      save_width <- display_width * save_scale
-      save_height <- display_height * save_scale
-      save_res <- 96 * save_scale
-      if (identical(save_mode, "custom")) {
-        save_width <- as.numeric(value_or(input$heatmap_save_width, 1800))
-        save_height <- as.numeric(value_or(input$heatmap_save_height, 1400))
-        save_res <- as.numeric(value_or(input$heatmap_save_res, 96))
-      }
-      png(
-        out_path,
-        width = save_width,
-        height = save_height,
-        units = "px",
-        res = save_res
-      )
-      heatmap_theme <- value_or(input$heatmap_theme, "publication")
-      hm_colors <- heatmap_palette_colors(input$heatmap_palette, heatmap_theme)
-      pheatmap::pheatmap(
-        hp$mat,
-        annotation_col = hp$ann_col,
-        cluster_rows = isTRUE(input$heatmap_cluster_rows),
-        cluster_cols = isTRUE(input$heatmap_cluster_cols),
-        scale = "none",
-        fontsize = as.numeric(value_or(input$heatmap_col_font_size, 10)),
-        fontsize_row = as.numeric(value_or(input$heatmap_row_font_size, 9)),
-        fontsize_col = as.numeric(value_or(input$heatmap_col_font_size, 10)),
-        fontfamily = heatmap_font_family(input$heatmap_font_family),
-        angle_col = value_or(input$heatmap_col_angle, "45"),
-        show_rownames = isTRUE(input$heatmap_show_row_names),
-        show_colnames = isTRUE(input$heatmap_show_col_names),
-        annotation_names_col = isTRUE(input$heatmap_show_annotation_names),
-        clustering_distance_rows = value_or(input$heatmap_distance, "euclidean"),
-        clustering_distance_cols = value_or(input$heatmap_distance, "euclidean"),
-        clustering_method = value_or(input$heatmap_cluster_method, "complete"),
-        border_color = heatmap_border_color(input$heatmap_border_style, heatmap_theme),
-        color = hm_colors,
-        breaks = heatmap_color_breaks(hp$mat, hm_colors)
-      )
-      dev.off()
-      showNotification(sprintf("Saved heatmap to %s", out_path), type = "message", duration = 6)
-    })
+    }
+    output$deg_heatmap_plot <- renderPlot(draw_current_heatmap(), res = 96)
+    register_plot_export("heatmap", draw_current_heatmap, function() {
+      paste("heatmap", input$plot_compare_col, input$plot_treatment, "vs", input$plot_control,
+            plot_effective_label_mode(), sep = "_")
+    }, function() c(9, 7))
   } else {
     empty_compare_input <- function(id, label) {
       renderUI(selectInput(id, label, choices = character(0), selected = character(0), selectize = FALSE))
@@ -4648,11 +4698,7 @@ server <- function(input, output, session) {
     })
     output$pca_plot <- renderPlot({
       plot.new()
-      text(0.5, 0.5, "PCA is available after DESeq2 normalized counts finish.")
-    }, width = function() {
-      as.numeric(value_or(input$pca_plot_width, 900))
-    }, height = function() {
-      as.numeric(value_or(input$pca_plot_height, 700))
+      text(0.5, 0.5, "PCA is available after DESeq2 finishes.")
     })
     output$deg_all_pca_ui <- renderUI({
       tags$p("PCA has not been generated yet.")
@@ -4823,14 +4869,15 @@ server <- function(input, output, session) {
     output$gsea_chart_ui <- renderUI({
       df <- chart_pathways()
       if (!nrow(df)) return(status_box("No pathways meet these filters. Select All tested or change the direction to explore the report.", "info"))
-      tagList(plotOutput("gsea_nes_chart", height = paste0(125 + 53 * nrow(df), "px")),
-              downloadButton("download_gsea_chart", "Download chart PDF"))
+      div(class = "rna-figure", plotOutput("gsea_nes_chart", height = paste0(125 + 53 * nrow(df), "px")))
     })
-    output$gsea_nes_chart <- renderPlot(print(pathway_figure()))
-    output$download_gsea_chart <- downloadHandler(
-      filename = function() download_filename(paste0("enrichment_", input$gsea_collection), ext = "pdf"),
-      content = function(file) ggplot2::ggsave(file, pathway_figure(), device = "pdf", width = 9, height = 2 + .55 * nrow(chart_pathways()))
-    )
+    output$gsea_chart_available <- reactive(nrow(chart_pathways()) > 0L)
+    outputOptions(output, "gsea_chart_available", suspendWhenHidden = FALSE)
+    draw_current_gsea <- function() print(pathway_figure())
+    output$gsea_nes_chart <- renderPlot(draw_current_gsea(), res = 96)
+    register_plot_export("gsea", draw_current_gsea, function() {
+      paste("GSEA", input$gsea_collection, input$gsea_treatment, "vs", input$gsea_control, sep = "_")
+    }, function() c(9, 2 + .55 * nrow(chart_pathways())))
     output$gsea_summary_plots_ui <- renderUI({
       req(input$gsea_treatment, input$gsea_control, input$gsea_collection)
       comp_dir <- gsea_comp_dir()
@@ -4848,12 +4895,15 @@ server <- function(input, output, session) {
       dotplot_rel <- plot_rel(sprintf("DotPlot_Top10.%s.png", input$gsea_collection))
       enrich_rel <- plot_rel(sprintf("EnrichmentPlot_Top10.%s.png", input$gsea_collection))
       if (is.null(dotplot_rel) && is.null(enrich_rel)) return(NULL)
+      saved_plot <- function(rel, title) {
+        if (is.null(rel)) return(NULL)
+        div(class = "rna-figure",
+            tags$img(src = rel, alt = title, style = "max-width: 100%;"),
+            tags$p(tags$a(href = rel, download = NA, paste("Download", title))))
+      }
       tags$details(tags$summary("Saved pipeline figures"),
-        if (!is.null(dotplot_rel))
-          tags$img(src = dotplot_rel, style = "max-width: 100%; border: 1px solid #ddd; margin-bottom: 12px;"),
-        if (!is.null(enrich_rel))
-          tags$img(src = enrich_rel, style = "max-width: 100%; border: 1px solid #ddd;")
-      )
+        saved_plot(dotplot_rel, "pathway dot plot"),
+        saved_plot(enrich_rel, "enrichment overview"))
     })
 
     output$gsea_pathway_plots_ui <- renderUI({
@@ -4870,7 +4920,7 @@ server <- function(input, output, session) {
           return(tags$div(
             tags$h5(title),
             tags$img(src = rendered_rel, style = "width: 100%; max-width: 100%; border: 1px solid #ddd; margin-bottom: 12px;"),
-            tags$p(tags$a(href = rel, target = "_blank", "Open original PDF"))
+            tags$p(tags$a(href = rel, download = NA, "Download original PDF"))
           ))
         }
         pdf_canvas_block(title, rel)
