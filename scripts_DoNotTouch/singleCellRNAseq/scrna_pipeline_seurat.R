@@ -802,8 +802,9 @@ run_doublet_one <- function(obj) {
 # mitochondrial/count/feature QC is deliberately performed afterward, per the
 # scDblFinder guidance, so potential low-quality members of true doublets are
 # still available to the classifier.
+prefilter_min_counts <- 200L
 minimal_prefilter_one <- function(obj) {
-  keep <- obj$nCount_RNA >= 200
+  keep <- obj$nCount_RNA >= prefilter_min_counts
   if (!any(keep)) stop("The minimal 200-count prefilter removed every cell in sample ", unique(obj$sample_id)[1], ".")
   subset(obj, cells = colnames(obj)[keep])
 }
@@ -870,6 +871,8 @@ utils::write.table(qc_by_sample, file.path(tables_dir, "qc_summary_by_sample.tsv
 qc_merged <- Reduce(function(a, b) merge(a, y = b), objects)
 DefaultAssay(qc_merged) <- "RNA"
 applied_cutoffs <- list(min_features = params$min_features, min_counts = params$min_counts, max_features = params$max_features, max_percent_mt = params$max_percent_mt)
+utils::write.table(data.frame(applied_cutoffs, prefilter_min_counts = prefilter_min_counts),
+  file.path(tables_dir, "qc_cutoffs_applied.tsv"), sep = "\t", row.names = FALSE, quote = FALSE)
 # Use the same names as the Scanpy runner so the app can display retained-cell
 # QC figures uniformly regardless of the selected analysis engine.
 save_plot(qc_violin_plot(qc_merged, applied_cutoffs, "Retained cells — applied QC cutoffs"), "01_qc_post_filter_violin.png", 14, 5)
@@ -943,6 +946,8 @@ if (integration %in% c("rpca", "cca", "harmony") && length(unique(batch_values[n
   pre_npcs <- max(2L, min(params$n_pcs, ncol(unintegrated) - 1L, length(Seurat::VariableFeatures(unintegrated)) - 1L))
   unintegrated <- Seurat::RunPCA(unintegrated, features = Seurat::VariableFeatures(unintegrated), npcs = pre_npcs, verbose = FALSE)
   preview_stdev <- Seurat::Stdev(unintegrated, reduction = "pca")
+  preprocess_normalization <- params$normalization
+  preprocess_group <- if (integration %in% c("rpca", "cca")) params$batch_column else "sample_id"
   preview_variance <- (preview_stdev ^ 2) / sum(preview_stdev ^ 2)
   utils::write.table(data.frame(PC = seq_along(preview_variance), variance_explained = preview_variance, percent_variance_explained = 100 * preview_variance), file.path(tables_dir, "pca_variance_explained.tsv"), sep = "\t", row.names = FALSE, quote = FALSE)
   save_plot(Seurat::ElbowPlot(unintegrated, ndims = min(50L, length(preview_variance))) + ggplot2::labs(title = "PCA elbow plot"), "03_pca_elbow_preview.png", 8, 5)
@@ -950,7 +955,8 @@ if (integration %in% c("rpca", "cca", "harmony") && length(unique(batch_values[n
     # The next user action is the combined final PCA/UMAP/clustering step.
     # Save the normalized checkpoint now so it can proceed directly from the
     # reviewed elbow plot without a separate preprocessing submission.
-    saveRDS(list(objects = objects, cells_before_qc = cells_before_qc, samples = samples, doublet_summary = doublet_summary), checkpoint_path("03_preprocessed"))
+    saveRDS(list(objects = objects, cells_before_qc = cells_before_qc, samples = samples, doublet_summary = doublet_summary,
+                 normalization = preprocess_normalization, integration_group = preprocess_group), checkpoint_path("03_preprocessed"))
     stage_marker("pca_preview")
     quit(save = "no", status = 0L)
   }
@@ -975,11 +981,14 @@ if (integration %in% c("rpca", "cca", "harmony") && length(unique(batch_values[n
   initial_table <- if (multiple_inputs) "preintegration_umap_coordinates.tsv" else "initial_umap_coordinates.tsv"
   utils::write.table(pre_table, file.path(tables_dir, initial_table), sep = "\t", row.names = FALSE, quote = FALSE)
   rm(unintegrated); invisible(gc())
-  saveRDS(list(objects = objects, cells_before_qc = cells_before_qc, samples = samples, doublet_summary = doublet_summary), checkpoint_path("03_preprocessed"))
+  saveRDS(list(objects = objects, cells_before_qc = cells_before_qc, samples = samples, doublet_summary = doublet_summary,
+               normalization = preprocess_normalization, integration_group = preprocess_group), checkpoint_path("03_preprocessed"))
   stage_marker("preprocess")
   if (identical(stage, "preprocess")) quit(save = "no", status = 0L)
 } else if (identical(stage, "cluster")) {
   pre_state <- require_checkpoint("03_preprocessed", "normalization and PCA")
+  preprocess_normalization <- pre_state$normalization %||% ""
+  preprocess_group <- pre_state$integration_group %||% ""
   objects <- pre_state$objects
   cells_before_qc <- pre_state$cells_before_qc
   samples <- pre_state$samples
@@ -1000,6 +1009,8 @@ if (integration %in% c("rpca", "cca", "harmony") && length(unique(batch_values[n
 
   integration_k_weight <- max(5L, min(50L, floor(min(vapply(objects, ncol, numeric(1))) / 2)))
   reduction_for_graph <- "pca"
+  # Earlier normalization can differ from the settings on a resumed job.
+  normalization_used <- if (identical(preprocess_normalization, params$normalization)) preprocess_normalization else ""
   if (identical(integration, "harmony")) {
     if (!requireNamespace("harmony", quietly = TRUE)) stop("Seurat Harmony integration requires the R package harmony.")
     features <- Seurat::SelectIntegrationFeatures(object.list = objects, nfeatures = 3000)
@@ -1034,6 +1045,7 @@ if (integration %in% c("rpca", "cca", "harmony") && length(unique(batch_values[n
   } else {
     obj <- Reduce(function(a, b) merge(a, y = b), objects)
     DefaultAssay(obj) <- "RNA"; obj <- Seurat::NormalizeData(obj, verbose = FALSE); obj <- Seurat::FindVariableFeatures(obj, nfeatures = 3000, verbose = FALSE)
+    normalization_used <- "lognormalize"
     obj <- Seurat::ScaleData(obj, verbose = FALSE); obj <- Seurat::RunPCA(obj, npcs = params$n_pcs, verbose = FALSE)
   }
   n_available <- ncol(Seurat::Embeddings(obj, reduction_for_graph)); dims <- seq_len(min(params$n_pcs, n_available))
@@ -1043,7 +1055,7 @@ if (integration %in% c("rpca", "cca", "harmony") && length(unique(batch_values[n
   utils::write.table(data.frame(gene = variable_genes, highly_variable = TRUE), file.path(tables_dir, "highly_variable_genes.tsv"), sep = "\t", row.names = FALSE, quote = FALSE)
   graph_neighbors <- min(params$n_neighbors, max(2L, ncol(obj) - 1L))
   obj <- Seurat::FindNeighbors(obj, reduction = reduction_for_graph, dims = dims, k.param = graph_neighbors, verbose = FALSE)
-  obj <- Seurat::FindClusters(obj, resolution = params$cluster_resolution, verbose = FALSE)
+  obj <- Seurat::FindClusters(obj, algorithm = 1L, resolution = params$cluster_resolution, verbose = FALSE)
   obj <- run_umap_with_allocated_threads(obj, reduction = reduction_for_graph, dims = dims,
                          n.neighbors = graph_neighbors, min.dist = params$umap_min_dist, spread = params$umap_spread,
                          metric = params$umap_metric,
@@ -1062,6 +1074,15 @@ if (integration %in% c("rpca", "cca", "harmony") && length(unique(batch_values[n
   # annotation or signature scoring creates a modified final object. Keep the
   # small gene list beside it without duplicating a multi-gigabyte RDS.
   utils::write.table(data.frame(gene = rownames(obj)), file.path(tables_dir, "dashboard_all_genes.tsv"), sep = "\t", row.names = FALSE, quote = FALSE)
+  applied_integration <- if (reduction_for_graph == "harmony") "harmony" else if (DefaultAssay(obj) == "integrated") integration else "none"
+  cluster_methods <- data.frame(
+    engine = "Seurat", engine_version = as.character(utils::packageVersion("Seurat")),
+    normalization = normalization_used, integration = applied_integration,
+    batch_key = if (applied_integration == "harmony") params$batch_column else if (applied_integration %in% c("rpca", "cca")) preprocess_group else "",
+    n_features = nrow(SeuratObject::Loadings(obj[["pca"]])), graph_dimensions = length(dims),
+    n_neighbors = graph_neighbors, algorithm = "Louvain", resolution = params$cluster_resolution,
+    umap_min_dist = params$umap_min_dist, umap_spread = params$umap_spread, umap_seed = params$seed)
+  utils::write.table(cluster_methods, file.path(tables_dir, "cluster_methods.tsv"), sep = "\t", row.names = FALSE, quote = FALSE)
   stage_marker("cluster")
   if (identical(stage, "cluster")) quit(save = "no", status = 0L)
 } else if (identical(stage, "annotate")) {

@@ -25,6 +25,9 @@ def test_signed_pathways():
         report = gseapy_wald_pathways(*args).set_index("Term")
         assert report.loc["High", "NES"] > 0 > report.loc["Low", "NES"]
         assert (report["FDR q-val"] < .05).all()
+        methods = pd.read_table(output / "report.gseapy.sets.gmt.csv.methods.tsv").iloc[0]
+        assert (methods.min_size, methods.max_size, methods.permutation_num, methods.seed) == (15, 500, 1000, 8)
+        assert methods.comparison == "Treated" and methods.reference == "Control"
         table.drop(columns="stat").to_csv(table_path, sep="\t")
         try:
             gseapy_wald_pathways(*args)

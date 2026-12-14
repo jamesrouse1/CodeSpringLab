@@ -406,20 +406,20 @@ human_bytes <- function(bytes) {
   paste0(format(round(bytes / (1024^power), digits), nsmall = digits, trim = TRUE), " ", units[[power + 1L]])
 }
 
-rna_tool_label <- function(folder) {
+rna_tool_label <- function(folder, paths) {
   labels <- c(
     project = "Project-level",
     manifest = "Manifest",
     design_matrix = "Design matrix",
     fastqc = "FastQC",
-    fastqc_cutadapt = "FastQC (trimmed)",
+    fastqc_cutadapt = "FastQC",
     cutadapt = "Cutadapt",
     star = "STAR",
-    star_summary = "STAR summary",
+    star_summary = "STAR",
     featurecounts = "featureCounts",
     counts = "Count matrices",
     deseq2 = "DESeq2",
-    deseq2_gene_name = "DESeq2 (gene names)",
+    deseq2_gene_name = "DESeq2",
     figures = "Exported figures",
     gseapy = "GSEA",
     rsem = "RSEM",
@@ -428,6 +428,12 @@ rna_tool_label <- function(folder) {
     log = "Logs"
   )
   label <- unname(labels[folder])
+  file <- basename(paths)
+  label[folder %in% c("fastqc", "fastqc_cutadapt") & grepl("_screen\\.", file, ignore.case = TRUE)] <- "FastQ Screen"
+  label[folder == "counts" & startsWith(file, "rsem_")] <- "RSEM"
+  label[folder == "counts" & startsWith(file, "kallisto_")] <- "Kallisto"
+  label[folder == "counts" & startsWith(file, "featurecounts_")] <- "featureCounts"
+  label[folder %in% c("deseq2", "deseq2_gene_name", "gseapy") & endsWith(file, ".methods.tsv")] <- "Run metadata"
   ifelse(is.na(label) | !nzchar(label), gsub("_", " ", folder, fixed = TRUE), label)
 }
 
@@ -461,7 +467,7 @@ rna_result_file_catalog <- function(root = data_dir, sample_ids = character(0)) 
   tool_folder <- sub("/.*$", "", relative)
   tool_folder[!grepl("/", relative, fixed = TRUE)] <- "project"
   data.frame(
-    Tool = rna_tool_label(tool_folder),
+    Tool = rna_tool_label(tool_folder, absolute),
     Sample = vapply(absolute, rna_file_sample_label, character(1), sample_ids = sample_ids),
     File = basename(absolute),
     Size = vapply(info$size, human_bytes, character(1)),
@@ -1026,6 +1032,9 @@ download_filename <- function(prefix, ext = "csv") {
   if (!nzchar(clean_prefix)) clean_prefix <- "table"
   paste0(clean_project, "_", clean_prefix, "_", format(Sys.Date(), "%Y%m%d"), ".", ext)
 }
+
+volcano_export_size <- c(7, 6)
+heatmap_export_size <- c(8, 7)
 
 plot_export_controls <- function(id, size = NULL) {
   prefix <- paste0("export_", id, "_")
@@ -2028,13 +2037,13 @@ rna_files_tab <- tabPanel(
   sidebarLayout(
     sidebarPanel(
       width = 3,
+      uiOutput("rna_file_tool_ui"),
       selectInput("rna_file_kind", "File type", choices = c("All types", "Tables", "Figures", "Reports", "Other"), selectize = FALSE),
-      selectInput("rna_file_tool", "Tool", choices = c("All tools" = "all", "Exported figures", sort(setdiff(unique(rna_result_files$Tool), "Exported figures"))), selected = "all", selectize = FALSE),
       uiOutput("rna_file_sample_ui"),
       downloadButton("download_rna_file_catalog", "Download file catalog"),
       downloadButton("download_selected_rna_file", "Download selected file", style = "display:none;"),
       tags$hr(),
-      helpText("Filter by tool and sample. Download or copy a path directly from its row. Delete permanently removes only that one confirmed project file.")
+      helpText("Download a file or copy its path from the Actions menu.")
     ),
     mainPanel(
       width = 9,
@@ -2259,11 +2268,13 @@ app_tabs <- list(
             div(class = "rna-figure rna-figure-standard", plotOutput("pca_plot", height = "100%")),
             if (deseq2_available) plot_export_controls("pca", c(8, 6))),
           tabPanel("Volcano",
-            div(class = "rna-figure rna-figure-standard", plotOutput("deg_volcano_plot", height = "100%")),
-            if (nrow(completed_deseq_catalog)) plot_export_controls("volcano", c(8, 6))),
+            div(class = "rna-volcano-view",
+              div(class = "rna-figure", plotOutput("deg_volcano_plot", height = "100%")),
+              if (nrow(completed_deseq_catalog)) plot_export_controls("volcano", volcano_export_size))),
           tabPanel("Heatmap",
-            div(class = "rna-figure rna-figure-heatmap", plotOutput("deg_heatmap_plot", height = "100%")),
-            if (nrow(completed_deseq_catalog)) plot_export_controls("heatmap", c(9, 7)))
+            div(class = "rna-heatmap-view",
+              div(class = "rna-figure", plotOutput("deg_heatmap_plot", height = "100%")),
+              if (nrow(completed_deseq_catalog)) plot_export_controls("heatmap", heatmap_export_size)))
         )
       )
     )
@@ -2838,7 +2849,12 @@ ui <- fluidPage(
       .volcano-options[open] summary { margin-bottom: 12px; }
       .rna-figure { min-width: 0; padding: 8px; background: white; border: 1px solid #d2dfdd; border-radius: 12px; }
       .rna-figure-standard { height: clamp(350px, 58vh, 620px); }
-      .rna-figure-heatmap { height: clamp(400px, 64vh, 700px); }
+      .rna-volcano-view, .rna-heatmap-view { width: 100%; margin-inline: auto; }
+      .rna-volcano-view { max-width: 700px; }
+      .rna-heatmap-view { max-width: 720px; }
+      .rna-volcano-view > .rna-figure, .rna-heatmap-view > .rna-figure { width: 100%; }
+      .rna-volcano-view > .rna-figure { aspect-ratio: 7 / 6; min-height: 320px; }
+      .rna-heatmap-view > .rna-figure { aspect-ratio: 8 / 7; min-height: 400px; }
       .rna-figure .shiny-plot-output img { display: block; max-width: 100%; height: auto; margin: auto; }
       .plot-export { display: grid; gap: 10px; padding: 12px 0; }
       .plot-export-actions { display: flex; flex-wrap: wrap; gap: 8px; }
@@ -3058,14 +3074,29 @@ server <- function(input, output, session) {
     candidate
   }
 
+  rna_file_tools <- reactive({
+    available <- sort(unique(rna_result_files_state()$Tool))
+    order <- c("Cutadapt", "FastQC", "FastQ Screen", "STAR", "featureCounts", "Count matrices", "DESeq2", "GSEA", "RSEM", "Kallisto", "MultiQC")
+    c(intersect(order, available), setdiff(available, order))
+  })
+  selected_rna_file_tool <- reactive({
+    tools <- rna_file_tools()
+    if (!length(tools)) return("")
+    selected <- value_or(input$rna_file_tool, "")
+    if (selected %in% tools) selected else tools[[1L]]
+  })
+  output$rna_file_tool_ui <- renderUI({
+    tools <- rna_file_tools()
+    if (!length(tools)) return(tags$p("No result files are available yet."))
+    selectInput("rna_file_tool", "Tool", choices = tools, selected = isolate(selected_rna_file_tool()), selectize = FALSE)
+  })
   rna_files_for_tool <- reactive({
-    tool <- value_or(input$rna_file_tool, "all")
     files <- rna_result_files_state()
-    if (identical(tool, "all")) files else files[files$Tool == tool, , drop = FALSE]
+    files[files$Tool == selected_rna_file_tool(), , drop = FALSE]
   })
   output$rna_file_sample_ui <- renderUI({
     available <- sort(unique(rna_files_for_tool()$Sample))
-    selected <- value_or(input$rna_file_sample, "all")
+    selected <- value_or(isolate(input$rna_file_sample), "all")
     if (!selected %in% c("all", available)) selected <- "all"
     selectInput("rna_file_sample", "Sample", choices = c("All samples / project-level" = "all", stats::setNames(available, available)), selected = selected, selectize = FALSE)
   })
@@ -3078,7 +3109,7 @@ server <- function(input, output, session) {
     selected_kind <- value_or(input$rna_file_kind, "All types")
     if (selected_kind != "All types") files <- files[kind == selected_kind, , drop = FALSE]
     sample <- value_or(input$rna_file_sample, "all")
-    if (!identical(sample, "all")) files <- files[files$Sample == sample, , drop = FALSE]
+    if (!identical(sample, "all") && sample %in% rna_files_for_tool()$Sample) files <- files[files$Sample == sample, , drop = FALSE]
     files
   })
   rna_files_display <- reactive({
@@ -4497,7 +4528,7 @@ server <- function(input, output, session) {
     register_plot_export("volcano", draw_current_volcano, function() {
       paste("volcano", input$plot_compare_col, input$plot_treatment, "vs", input$plot_control,
             plot_effective_label_mode(), sep = "_")
-    }, function() c(8, 6))
+    }, function() volcano_export_size)
 
     heatmap_selected_genes <- reactive({
       if (identical(input$heatmap_gene_mode, "manual")) {
@@ -4648,7 +4679,7 @@ server <- function(input, output, session) {
     register_plot_export("heatmap", draw_current_heatmap, function() {
       paste("heatmap", input$plot_compare_col, input$plot_treatment, "vs", input$plot_control,
             plot_effective_label_mode(), sep = "_")
-    }, function() c(9, 7))
+    }, function() heatmap_export_size)
   } else {
     empty_compare_input <- function(id, label) {
       renderUI(selectInput(id, label, choices = character(0), selected = character(0), selectize = FALSE))

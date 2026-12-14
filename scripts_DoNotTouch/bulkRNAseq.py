@@ -2557,14 +2557,18 @@ def gseapy_wald_pathways(geneset, genome, feature, deseq_dir, output_dir, refere
     if len(ranks) < 15 or ranks.Wald.nunique() < 2:
         raise ValueError("Too few mapped genes or distinct Wald statistics for preranked GSEA.")
     library = _load_gsea_gene_sets(geneset, output_dir)
-    run = gp.prerank(rnk=ranks, gene_sets=library, outdir=output_dir, min_size=15,
-                     max_size=500, permutation_num=1000, threads=4, seed=8, ascending=False)
+    settings = dict(min_size=15, max_size=500, permutation_num=1000, seed=8)
+    run = gp.prerank(rnk=ranks, gene_sets=library, outdir=output_dir,
+                     threads=4, ascending=False, **settings)
     pathways = run.res2d.copy()
     for column in ["FDR q-val", "NES", "NOM p-val"]:
         pathways[column] = pd.to_numeric(pathways[column], errors="raise")
     pathways = pathways.sort_values(["FDR q-val", "Term"])
     pathways["Ranking"] = "DESeq2 Wald statistic"
     dest = os.path.join(output_dir, "report.gseapy." + _safe_gsea_name(geneset) + ".csv")
+    methods_record = dict(settings, job_id=os.getenv("SLURM_JOB_ID", ""), gseapy_version=gp.__version__,
+                          comparison=comparison, reference=reference, genome=genome)
+    pd.DataFrame([methods_record]).to_csv(dest + ".methods.tsv", sep="\t", index=False)
     pathways.to_csv(dest, index=False)
     return pathways
 

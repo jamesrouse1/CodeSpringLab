@@ -84,6 +84,11 @@ stopifnot(NROW(pre) == 360L, NROW(final) == 360L, all(c("sample_id", "condition"
 doublets <- utils::read.delim(file.path(out, "tables", "doublet_summary_by_capture.tsv"), check.names = FALSE)
 stopifnot(NROW(doublets) == 2L, identical(sort(doublets$capture_id), c("capture_1", "capture_2")), is.na(doublets$expected_doublet_rate[doublets$capture_id == "capture_1"]))
 obj <- readRDS(file.path(out, "objects", "processed_seurat.rds"))
+record <- utils::read.delim(file.path(out, "tables", "cluster_methods.tsv"))
+stopifnot(record$engine == "Seurat", record$engine_version == as.character(packageVersion("Seurat")),
+  record$normalization == "lognormalize", record$integration == "harmony", record$batch_key == "technical_batch",
+  record$n_features == nrow(SeuratObject::Loadings(obj[["pca"]])), record$graph_dimensions == 10,
+  record$algorithm == "Louvain", record$resolution == 0.4, record$umap_seed == 1234)
 stopifnot("harmony" %in% names(obj@reductions), "umap" %in% names(obj@reductions), NROW(obj) == length(genes))
 
 # The interactive dashboard queries this reusable object for one normalized
@@ -121,6 +126,8 @@ stopifnot(status == 0L, file.exists(file.path(out_rpca, "_COMPLETE")))
 pre_state <- readRDS(file.path(out_rpca, "checkpoints", "03_preprocessed_seurat.rds"))
 stopifnot(length(pre_state$objects) == 2L, identical(sort(names(pre_state$objects)), c("run_1", "run_2")))
 rpca_obj <- readRDS(file.path(out_rpca, "objects", "processed_seurat.rds"))
+record <- utils::read.delim(file.path(out_rpca, "tables", "cluster_methods.tsv"))
+stopifnot(record$integration == "rpca", record$batch_key == "technical_batch")
 stopifnot(all(c("counts", "data") %in% SeuratObject::Layers(rpca_obj[["RNA"]])))
 
 # Exercise the real capture-aware automatic-rate path when scDblFinder is

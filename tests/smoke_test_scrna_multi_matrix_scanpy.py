@@ -89,6 +89,11 @@ try:
     doublets = pd.read_csv(out / "tables/doublet_summary_by_capture.tsv", sep="\t")
     assert len(doublets) == 1 and doublets.loc[0, "capture_id"] == "capture_1"
     saved = ad.read_h5ad(out / "objects/processed_scanpy.h5ad")
+    record = pd.read_csv(out / "tables/cluster_methods.tsv", sep="\t").iloc[0]
+    assert record.engine == "Scanpy" and record.engine_version and record.normalization == "lognormalize"
+    assert record.integration == "harmony" and record.batch_key == "technical_batch" and record.algorithm == "Leiden"
+    assert record.n_features == saved.var["highly_variable"].sum() and record.graph_dimensions == 10
+    assert record.n_neighbors == saved.uns["neighbors"]["params"]["n_neighbors"] and record.resolution == 0.4
     assert "Antibody1" not in saved.raw.var_names
     # The source contains normalized .raw, genuine counts in X, and prior
     # clusters. Inspection should also produce a usable continuation object.

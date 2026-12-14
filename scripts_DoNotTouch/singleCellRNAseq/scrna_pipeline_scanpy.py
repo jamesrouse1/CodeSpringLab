@@ -14,6 +14,7 @@ import json
 import os
 import re
 import sys
+from importlib.metadata import version
 from pathlib import Path
 
 # Batch jobs and local tests have no interactive display.  Explicitly use the
@@ -1351,13 +1352,15 @@ def main():
         # Replace the inspection preview with the exact same unfiltered cells,
         # now annotated with the cutoffs the user chose for this QC run.
         save_qc_plots(adata, figures, prefix="00_qc_pre_filter", cutoffs=p, state_label="Before QC filtering", gene_axis_from_zero=p["qc_preset"] == "pbmc3k", tutorial_cutoff_labels=p["qc_preset"] == "pbmc3k")
+        prefilter_min_counts = 200
         pd.DataFrame([{
             "min_features": p["min_features"], "min_counts": p["min_counts"],
+            "prefilter_min_counts": prefilter_min_counts,
             "max_features": p["max_features"], "max_percent_mt": p["max_percent_mt"],
             "remove_predicted_doublets": p["remove_doublets"],
         }]).to_csv(tables / "qc_cutoffs_applied.tsv", sep="\t", index=False)
         cells_before_qc = adata.obs.groupby("sample_id", observed=True).size().rename("cells_input")
-        minimal_keep = adata.obs["total_counts"] >= 200
+        minimal_keep = adata.obs["total_counts"] >= prefilter_min_counts
         adata = adata[minimal_keep].copy()
         if adata.n_obs == 0:
             raise SystemExit("The minimal 200-count prefilter removed every cell.")
@@ -1420,6 +1423,7 @@ def main():
         # Scanpy's sparse PCA supports implicit zero-centering, so this is
         # standard centered PCA without densifying the full expression matrix.
         sc.tl.pca(adata, n_comps=n_pcs, svd_solver="arpack", use_highly_variable=use_hvg, zero_center=True, random_state=p["seed"])
+        adata.uns["codespring_pca_preparation"] = {"normalization": "lognormalize", "n_features": pca_features}
         pca_ratio = np.asarray(adata.uns["pca"]["variance_ratio"]).ravel()
         recommended_pcs = recommended_pcs_from_variance(pca_ratio)
         pd.DataFrame({"PC": np.arange(1, len(pca_ratio) + 1), "variance_explained": pca_ratio, "percent_variance_explained": 100 * pca_ratio}).to_csv(tables / "pca_variance_explained.tsv", sep="\t", index=False)
@@ -1497,7 +1501,9 @@ def main():
             except Exception as exc:
                 raise SystemExit("Harmony integration was requested but harmonypy was unavailable or failed: " + str(exc)) from exc
             representation = "X_harmony"
-        sc.pp.neighbors(adata, n_neighbors=min(p["n_neighbors"], max(2, adata.n_obs - 1)), n_pcs=min(n_pcs, adata.obsm[representation].shape[1]), use_rep=representation, metric=p["umap_metric"])
+        graph_dimensions = min(n_pcs, adata.obsm[representation].shape[1])
+        graph_neighbors = min(p["n_neighbors"], max(2, adata.n_obs - 1))
+        sc.pp.neighbors(adata, n_neighbors=graph_neighbors, n_pcs=graph_dimensions, use_rep=representation, metric=p["umap_metric"])
         sc.tl.umap(adata, min_dist=p["umap_min_dist"], spread=p["umap_spread"], init_pos=p["umap_init_pos"], random_state=p["seed"])
         sc.tl.leiden(adata, resolution=p["cluster_resolution"], key_added="cluster", random_state=p["seed"])
         adata.uns["codespring_integration"] = integration
@@ -1508,6 +1514,17 @@ def main():
             save_umap(adata, "sample_id", figures / "04_umap_samples_pre_annotation.png", title="UMAP by input sample")
         save_umap_coordinates(adata, tables)
         write_h5ad_checkpoint(adata, cluster_checkpoint)
+        preparation = adata.uns.get("codespring_pca_preparation", {})
+        # scVI consumes all retained genes from the counts layer, independently of PCA preprocessing.
+        pd.DataFrame([{
+            "engine": "Scanpy", "engine_version": version("scanpy"),
+            "normalization": "counts" if integration == "scvi" else preparation.get("normalization", ""),
+            "integration": integration, "batch_key": batch_key if integration != "none" else "",
+            "n_features": adata.n_vars if integration == "scvi" else preparation.get("n_features", ""),
+            "graph_dimensions": graph_dimensions, "n_neighbors": adata.uns["neighbors"]["params"]["n_neighbors"],
+            "algorithm": "Leiden", "resolution": p["cluster_resolution"], "umap_min_dist": p["umap_min_dist"],
+            "umap_spread": p["umap_spread"], "umap_seed": p["seed"],
+        }]).to_csv(tables / "cluster_methods.tsv", sep="\t", index=False)
         mark_complete("cluster")
         if stage == "cluster":
             return

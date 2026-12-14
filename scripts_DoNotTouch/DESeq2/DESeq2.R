@@ -41,16 +41,18 @@ varying <- vapply(design_data, nlevels, integer(1)) > 1L
 model <- reformulate(names(design_data)[varying])
 mm <- model.matrix(model, design_data)
 if (qr(mm)$rank != ncol(mm) || nrow(mm) <= ncol(mm)) stop("The selected model is confounded or has no residual degrees of freedom. Review the design variables.")
+minimum_total <- 10L
+fdr_cutoff <- 0.05
 make_dds <- function(metadata, formula) {
   x <- mat[, rownames(metadata), drop = FALSE]
   if (any(colSums(x) == 0)) stop("One or more samples have zero total counts.")
-  keep <- rowSums(x) >= 10
+  keep <- rowSums(x) >= minimum_total
   if (sum(keep) < 2L) stop("Fewer than two genes pass the total count filter (10).")
   DESeqDataSetFromMatrix(x[keep, , drop = FALSE], metadata, formula)
 }
-dds <- DESeq(make_dds(design_data, model))
+dds <- DESeq(make_dds(design_data, model), sfType = "ratio", test = "Wald")
 coef_name <- make.names(paste(condition, comparison, "vs", reference, sep = "_"))
-res <- results(dds, contrast = c(condition, comparison, reference), alpha = 0.05)
+res <- results(dds, contrast = c(condition, comparison, reference), alpha = fdr_cutoff, pAdjustMethod = "BH")
 shrunk <- lfcShrink(dds, coef = coef_name, type = "apeglm")
 tab <- as.data.frame(res)
 tab$MLE_log2FoldChange <- res$log2FoldChange
@@ -121,5 +123,12 @@ ggsave(output("volcano", ".png"), volcano, width = 7, height = 5, dpi = 300)
 png(output("MAplot", ".png"), units = "in", width = 6, height = 5, res = 300)
 plotMA(shrunk, alpha = .05)
 dev.off()
-write.table(tab[!is.na(tab$padj) & tab$padj < .05, , drop = FALSE], output("DEG_fdr0.05", ".txt"), sep = "\t", quote = FALSE, col.names = NA)
+write.table(tab[!is.na(tab$padj) & tab$padj < fdr_cutoff, , drop = FALSE], output("DEG_fdr0.05", ".txt"), sep = "\t", quote = FALSE, col.names = NA)
+methods_record <- data.frame(
+  job_id = Sys.getenv("SLURM_JOB_ID"), comparison = comparison, reference = reference,
+  n_comparison = sum(design_data[[condition]] == comparison), n_reference = sum(design_data[[condition]] == reference),
+  model = paste(deparse(model), collapse = " "), minimum_total = minimum_total, fdr = fdr_cutoff,
+  deseq2_version = as.character(packageVersion("DESeq2")), apeglm_version = as.character(packageVersion("apeglm"))
+)
+write.table(methods_record, paste0(output("DEG", ".txt"), ".methods.tsv"), sep = "\t", quote = TRUE, row.names = FALSE)
 write.table(tab, output("DEG", ".txt"), sep = "\t", quote = FALSE, col.names = NA)

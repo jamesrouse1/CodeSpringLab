@@ -24,6 +24,9 @@ local({
   }
   stopifnot(run(design[8:1, ]) == 0L)
   results <- read.delim(file.path(root, "DEG_Treated_vs_Control(ref).txt"), row.names = 1)
+  record <- read.delim(file.path(root, "DEG_Treated_vs_Control(ref).txt.methods.tsv"))
+  stopifnot(identical(record$model, "~batch + condition"), record$n_comparison == 4, record$n_reference == 4,
+            record$minimum_total == 10L, record$fdr == .05, record$deseq2_version == as.character(packageVersion("DESeq2")))
   stopifnot(nrow(results) == length(gene), median(results[gene[1:40], "stat"]) > 0,
             median(results[gene[41:80], "stat"]) < 0, all(results[gene[1:80], "padj"] < .05))
   all_vst <- readRDS(file.path(root, "pca_vst_all_samples.rds"))

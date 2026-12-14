@@ -70,6 +70,10 @@ stopifnot(
   any(app_env$rna_result_files$Tool == "STAR" & app_env$rna_result_files$Sample == "S1" & app_env$rna_result_files$File == "S1_Log.final.out"),
   !any(grepl("/", app_env$rna_result_files$File, fixed = TRUE))
 )
+stopifnot(identical(app_env$rna_tool_label(
+  c("fastqc_cutadapt", "fastqc", "counts", "counts", "star_summary", "deseq2_gene_name"),
+  c("S1_fastqc.html", "S1_screen.html", "rsem_genes_matrix.txt", "kallisto_tpm_matrix.txt", "summary.tsv", "DEG_A_vs_B.txt")),
+  c("FastQC", "FastQ Screen", "RSEM", "Kallisto", "STAR", "DESeq2")))
 
 ui_text <- paste(as.character(app_env$ui), collapse = "\n")
 server_text <- paste(deparse(body(app_env$server)), collapse = "\n")
@@ -88,6 +92,21 @@ stopifnot(
 
 # Exercise the real reactive and export with opposing color and label cutoffs.
 shiny::testServer(app_env$server, {
+  stopifnot(identical(unique(rna_files_filtered()$Tool), "STAR"))
+  session$setInputs(rna_file_tool = "DESeq2", rna_file_sample = "S1")
+  stopifnot(identical(unique(rna_files_filtered()$Tool), "DESeq2"), all(rna_files_filtered()$Sample == "Project-level"))
+  session$setInputs(rna_file_tool = "GSEA", rna_file_kind = "Figures")
+  stopifnot(!nrow(rna_files_filtered()))
+  session$setInputs(rna_file_kind = "Tables")
+  stopifnot(identical(rna_files_filtered()$File, "report.gseapy.Hallmark.csv"))
+  saved_catalog <- rna_result_files_state()
+  rna_result_files_state(saved_catalog[0, ])
+  stopifnot(!length(rna_file_tools()), !nrow(rna_files_filtered()))
+  rna_result_files_state(saved_catalog[saved_catalog$Tool == "STAR", ])
+  stopifnot(identical(selected_rna_file_tool(), "STAR"), !nrow(rna_files_filtered()))
+  session$setInputs(rna_file_kind = "All types")
+  stopifnot(identical(rna_files_filtered()$Tool, "STAR"))
+  rna_result_files_state(saved_catalog)
   session$setInputs(deg_compare_col = "treatment", deg_treatment = "Treated", deg_control = "Control")
   mle_columns <- c("MLE_log2FoldChange", "MLE_lfcSE")
   stopifnot(all(mle_columns %in% names(deg_raw_df())), !any(mle_columns %in% names(deg_df())),
