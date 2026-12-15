@@ -1868,25 +1868,36 @@ save_cell_level_de_plots <- function(subset_obj, cell_de, group_column, comparis
   assay_candidates <- unique(c(DefaultAssay(subset_obj), "RNA", "SCT"))
   assay_candidates <- assay_candidates[assay_candidates %in% names(subset_obj@assays)]
   assay <- assay_candidates[vapply(assay_candidates, function(candidate) "data" %in% assay_layers_safe(subset_obj, candidate), logical(1))][1]
-  if (is.na(assay)) return(invisible(TRUE))
+  if (is.na(assay)) stop("No normalized expression layer was available for the cell-level heatmap.")
   expression <- Seurat::GetAssayData(subset_obj, assay = assay, layer = "data")
   genes <- head(intersect(genes, rownames(expression)), 30L)
-  if (!length(genes)) return(invisible(TRUE))
+  if (!length(genes)) stop("The differential genes were absent from the normalized expression layer.")
   groups <- as.character(subset_obj@meta.data[[group_column]])
   set.seed(1234L)
   chosen <- unlist(lapply(c(reference, comparison), function(group) {
     cells <- colnames(subset_obj)[groups == group]
     if (length(cells) > 50L) sample(cells, 50L) else cells
   }), use.names = FALSE)
-  matrix <- as.matrix(expression[genes, chosen, drop = FALSE])
-  matrix <- t(scale(t(matrix))); matrix[!is.finite(matrix)] <- 0; matrix <- pmax(-2.5, pmin(2.5, matrix))
-  annotation <- data.frame(Group = factor(groups[match(chosen, colnames(subset_obj))], levels = c(reference, comparison)), row.names = chosen)
-  heatmap_path <- file.path(job_dir, paste0("heatmap__cell_level_Wilcoxon__", file_slug, ".png"))
-  if (requireNamespace("pheatmap", quietly = TRUE)) {
-    grDevices::png(heatmap_path, width = 1800, height = 1350, res = 180, type = "cairo")
-    pheatmap::pheatmap(matrix, cluster_rows = TRUE, cluster_cols = FALSE, show_colnames = FALSE, annotation_col = annotation, gaps_col = sum(annotation$Group == reference), color = grDevices::colorRampPalette(c("#2166AC", "#F7F7F7", "#C51B29"))(101), border_color = NA, main = paste0("Top differential genes: ", comparison, " vs ", reference))
-    grDevices::dev.off()
+  scaled <- t(scale(t(as.matrix(expression[genes, chosen, drop = FALSE]))))
+  scaled[!is.finite(scaled)] <- 0
+  scaled[] <- pmax(-2.5, pmin(2.5, scaled))
+  if (nrow(scaled) > 1L) {
+    scaled <- scaled[stats::hclust(stats::dist(scaled))$order, , drop = FALSE]
   }
+  group <- factor(groups[match(chosen, colnames(subset_obj))], levels = c(reference, comparison))
+  tiles <- data.frame(cell = factor(rep(chosen, each = nrow(scaled)), levels = chosen),
+    gene = factor(rep(rownames(scaled), times = ncol(scaled)), levels = rev(rownames(scaled))),
+    group = rep(group, each = nrow(scaled)), z = as.vector(scaled))
+  heatmap <- ggplot2::ggplot(tiles, ggplot2::aes(.data$cell, .data$gene, fill = .data$z)) +
+    ggplot2::geom_raster() + ggplot2::facet_grid(cols = ggplot2::vars(group), scales = "free_x", space = "free_x") +
+    ggplot2::scale_fill_gradient2(low = "#2166AC", mid = "#F7F7F7", high = "#C51B29", limits = c(-2.5, 2.5)) +
+    ggplot2::labs(title = paste("Top differential genes:", comparison, "vs", reference),
+      x = "Cells", y = NULL, fill = "Gene\nz-score") +
+    ggplot2::theme_minimal(base_size = 11) + ggplot2::theme(axis.text.x = ggplot2::element_blank(),
+      axis.ticks.x = ggplot2::element_blank(), panel.grid = ggplot2::element_blank(),
+      strip.text = ggplot2::element_text(face = "bold"))
+  heatmap_path <- file.path(job_dir, paste0("heatmap__cell_level_Wilcoxon__", file_slug, ".png"))
+  ggplot2::ggsave(heatmap_path, heatmap, width = 10, height = 7.5, dpi = 180)
   invisible(TRUE)
 }
 

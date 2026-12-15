@@ -1,10 +1,17 @@
 #!/usr/bin/env Rscript
 args <- commandArgs(trailingOnly = TRUE)
-if (length(args) != 3L) stop("Usage: extract_seurat_marker_expression.R <processed.rds> <gene> <output.tsv.gz>")
+if (!length(args) %in% 3:4) stop("Usage: extract_seurat_marker_expression.R <processed.rds> <gene> <output.tsv.gz> [object_version]")
 if (!requireNamespace("Seurat", quietly = TRUE)) stop("Seurat is required to extract normalized marker expression.")
 object_path <- normalizePath(args[[1]], mustWork = TRUE)
 gene <- args[[2]]
 output_path <- path.expand(args[[3]])
+check_version <- function() {
+  if (length(args) < 4L || !nzchar(args[[4]])) return()
+  info <- file.info(object_path, extra_cols = FALSE)
+  version <- sprintf("%.0f:%.6f:%.6f", info$size, as.numeric(info$mtime), as.numeric(info$ctime))
+  if (!identical(version, args[[4]])) stop("The checkpoint changed. Select the marker again to use the new object.")
+}
+check_version()
 obj <- readRDS(object_path)
 if (is.list(obj) && inherits(obj$object, "Seurat")) obj <- obj$object
 if (!inherits(obj, "Seurat")) stop("Processed RDS is not a Seurat object.")
@@ -56,6 +63,13 @@ if (is.null(expression) || !length(cells)) {
 if (length(expression) != length(cells)) stop("Normalized expression length does not match the cell barcodes.")
 result <- data.frame(cell = cells, expression = expression, stringsAsFactors = FALSE)
 dir.create(dirname(output_path), recursive = TRUE, showWarnings = FALSE)
-connection <- gzfile(output_path, open = "wt")
-utils::write.table(result, connection, sep = "\t", row.names = FALSE, quote = FALSE)
-close(connection)
+publish <- function() {
+  temporary <- tempfile(".marker-", tmpdir = dirname(output_path), fileext = ".tsv.gz")
+  on.exit(unlink(temporary))
+  connection <- gzfile(temporary, open = "wt")
+  tryCatch(utils::write.table(result, connection, sep = "\t", row.names = FALSE, quote = FALSE),
+    finally = close(connection))
+  check_version()
+  if (!file.rename(temporary, output_path)) stop("Could not publish marker expression: ", output_path)
+}
+publish()

@@ -1,11 +1,12 @@
 #!/usr/bin/env Rscript
 
 args <- commandArgs(trailingOnly = TRUE)
-if (length(args) != 3L) stop("Usage: cutrun_project_summary.R <data_dir> <out_dir> <peak_calling|differential>")
+if (!length(args) %in% 3:4) stop("Usage: cutrun_project_summary.R <data_dir> <out_dir> <peak_calling|differential> [native|nfcore]")
 
 data_dir <- normalizePath(args[[1]], mustWork = TRUE)
 out_dir <- normalizePath(args[[2]], mustWork = FALSE)
 kind <- match.arg(tolower(args[[3]]), c("peak_calling", "differential"))
+backend <- if (length(args) == 4L) match.arg(args[[4]], c("native", "nfcore")) else "native"
 dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
 
 `%||%` <- function(x, y) {
@@ -35,7 +36,7 @@ kv_value <- function(values, key, default = "") {
 
 line_count <- function(path) {
   if (!file.exists(path)) return(NA_integer_)
-  value <- tryCatch(system2("wc", c("-l", "--", path), stdout = TRUE, stderr = FALSE), error = function(e) character(0))
+  value <- tryCatch(system2("wc", c("-l", "--", shQuote(path)), stdout = TRUE, stderr = FALSE), error = function(e) character(0))
   if (!length(value)) return(NA_integer_)
   number <- suppressWarnings(as.integer(sub("^\\s*([0-9]+).*$", "\\1", value[[1]])))
   if (is.na(number)) NA_integer_ else number
@@ -107,8 +108,59 @@ metadata_from_diffbind_sheets <- function() {
   meta[!duplicated(meta$Sample), , drop = FALSE]
 }
 
-make_peak_calling_summary <- function() {
-  meta <- metadata_from_diffbind_sheets()
+nfcore_root <- file.path(data_dir, "nfcore_cutandrun")
+nfcore_peaks <- file.path(nfcore_root, "results", "03_peak_calling")
+nfcore_targets <- function() {
+  mapping <- read_tsv(file.path(nfcore_root, ".codespring", "sample_mapping.tsv"))
+  if (!all(c("codespring_sample", "nfcore_group", "replicate", "role") %in% names(mapping))) {
+    stop("The nf-core sample mapping is missing or incomplete.")
+  }
+  required <- c("codespring_sample", "nfcore_group", "replicate")
+  keep <- which(mapping$role == "target")
+  mapping <- unique(mapping[keep, c(required, intersect("control_sample", names(mapping))), drop = FALSE])
+  if (!NROW(mapping) || anyNA(mapping[required]) || any(!nzchar(mapping$codespring_sample)) || any(!nzchar(mapping$nfcore_group))) {
+    stop("The nf-core mapping contains no usable target sample identifiers.")
+  }
+  mapping$published_id <- paste0(mapping$nfcore_group, "_R", mapping$replicate)
+  if (anyDuplicated(mapping$codespring_sample) || anyDuplicated(mapping$published_id)) stop("Ambiguous sample identifiers in the nf-core mapping.")
+  mapping
+}
+
+nfcore_peak_metadata <- function(targets) {
+  meta <- data.frame(Sample = targets$codespring_sample, Replicate = targets$replicate, check.names = FALSE)
+  if ("control_sample" %in% names(targets)) meta[["IgG control"]] <- targets$control_sample
+  design <- read_tsv(file.path(data_dir, "manifest", "design_matrix.txt"))
+  if ("sample" %in% names(design)) {
+    selected <- match(meta$Sample, design$sample)
+    labels <- c(cell_type = "Cell type", condition = "Condition", mark = "Mark", target = "Mark")
+    for (field in intersect(names(labels), names(design))) {
+      label <- labels[[field]]
+      if (!label %in% names(meta)) meta[[label]] <- design[[field]][selected]
+    }
+  }
+  meta
+}
+
+nfcore_peak_rows <- function(targets) {
+  called <- file.path(nfcore_peaks, "04_called_peaks")
+  seacr <- list.files(file.path(called, "seacr"), pattern = "[.]seacr[.]peaks[.](stringent|relaxed)[.]bed$", full.names = TRUE, ignore.case = TRUE)
+  macs <- list.files(file.path(called, "macs2"), pattern = "[.]macs2_peaks[.](narrowPeak|broadPeak)$", full.names = TRUE, ignore.case = TRUE)
+  files <- c(seacr, macs)
+  ids <- sub("[.](seacr[.]peaks|macs2_peaks)[.].*$", "", basename(files), ignore.case = TRUE)
+  index <- match(ids, targets$published_id)
+  files <- files[!is.na(index)]
+  if (!length(files)) return(data.frame())
+  index <- index[!is.na(index)]
+  is_seacr <- files %in% seacr
+  setting <- ifelse(is_seacr,
+    sub("^.*[.]peaks[.](.*)[.]bed$", "\\1", basename(files), ignore.case = TRUE),
+    sub("Peak$", "", tools::file_ext(files), ignore.case = TRUE))
+  data.frame(Sample = targets$codespring_sample[index], `Peak caller / setting` = paste(ifelse(is_seacr, "SEACR", "MACS2"), setting),
+    `Peak count` = vapply(files, line_count, integer(1), USE.NAMES = FALSE), FRiP = NA_real_,
+    Stringency = ifelse(is_seacr, setting, NA_character_), `Peak file` = files, check.names = FALSE)
+}
+
+native_peak_rows <- function() {
   seacr_root <- file.path(data_dir, "seacr")
   seacr_files <- if (dir.exists(seacr_root)) list.files(seacr_root, pattern = "_seacr_summary\\.txt$", recursive = TRUE, full.names = TRUE) else character(0)
   seacr_rows <- lapply(seacr_files, function(path) {
@@ -128,6 +180,19 @@ make_peak_calling_summary <- function() {
       FRiP = NA_character_, Stringency = kv_value(values, "qvalue"),
       `Peak file` = kv_value(values, "peak_file"), stringsAsFactors = FALSE, check.names = FALSE)
   })
+  c(seacr_rows, macs_rows)
+}
+
+make_peak_calling_summary <- function() {
+  if (backend == "nfcore") {
+    targets <- nfcore_targets()
+    meta <- nfcore_peak_metadata(targets)
+    caller_rows <- list(nfcore_peak_rows(targets))
+    if (!NROW(caller_rows[[1]])) stop("No published per-sample nf-core SEACR or MACS2 peaks were found.")
+  } else {
+    meta <- metadata_from_diffbind_sheets()
+    caller_rows <- native_peak_rows()
+  }
   overlap_root <- file.path(data_dir, "peak_overlap")
   overlap_files <- if (dir.exists(overlap_root)) list.files(overlap_root, pattern = "_summary\\.txt$", recursive = TRUE, full.names = TRUE) else character(0)
   overlap_rows <- lapply(overlap_files, function(path) {
@@ -138,12 +203,13 @@ make_peak_calling_summary <- function() {
       FRiP = NA_character_, Stringency = kv_value(values, "minimum_reciprocal_overlap"),
       `Peak file` = kv_value(values, "overlap_bed", sub("_summary\\.txt$", ".bed", path)), stringsAsFactors = FALSE, check.names = FALSE)
   })
-  long <- bind_rows_fill(c(seacr_rows, macs_rows, overlap_rows))
+  long <- bind_rows_fill(c(caller_rows, overlap_rows))
   if (NROW(meta) && NROW(long)) long <- merge(meta, long, by = "Sample", all.y = TRUE, sort = FALSE)
   if (!NROW(long)) long <- data.frame(Message = "No completed CUT&RUN peak-calling summaries were found.", stringsAsFactors = FALSE)
   wide <- if (NROW(long) && all(c("Sample", "Peak caller / setting", "Peak count") %in% names(long))) {
-    keys <- unique(long$Sample)
+    keys <- if (backend == "nfcore") meta$Sample else unique(long$Sample)
     base <- if (NROW(meta)) meta[match(keys, meta$Sample), , drop = FALSE] else data.frame(Sample = keys, stringsAsFactors = FALSE)
+    base$Sample <- keys
     for (setting in unique(long[["Peak caller / setting"]])) {
       column <- paste0("Peaks: ", setting)
       base[[column]] <- vapply(keys, function(sample) {
@@ -159,6 +225,12 @@ make_peak_calling_summary <- function() {
 make_differential_summary <- function() {
   root <- file.path(data_dir, "cutrun_diffbind")
   summary_files <- if (dir.exists(root)) list.files(root, pattern = "^cutrun_diffbind_summary\\.tsv$", recursive = TRUE, full.names = TRUE) else character(0)
+  if (backend == "nfcore") {
+    targets <- nfcore_targets()
+    tracks <- list.files(file.path(nfcore_peaks, "03_bed_to_bigwig"), pattern = "[.](bigwig|bw)$", full.names = TRUE, ignore.case = TRUE)
+    tracks <- tracks[file.size(tracks) > 0]
+    track_ids <- tools::file_path_sans_ext(basename(tracks))
+  }
   rows <- lapply(summary_files, function(summary_file) {
     summary <- read_tsv(summary_file)
     if (!NROW(summary)) return(data.frame())
@@ -199,8 +271,14 @@ make_differential_summary <- function() {
       row[[paste0(label, " | FRiP")]] <- if (NROW(qc_hit) && "FRiP" %in% names(qc_hit)) qc_hit$FRiP[[1]] else NA
       row[[paste0(label, " | library size")]] <- if (NROW(norm_hit) && "library_size" %in% names(norm_hit)) norm_hit$library_size[[1]] else NA
       row[[paste0(label, " | normalization factor")]] <- if (NROW(norm_hit) && "normalization_factor" %in% names(norm_hit)) norm_hit$normalization_factor[[1]] else NA
-      row[[paste0(label, " | CPM BigWig")]] <- file.path(bam_dir, paste0(sample, "_fragments.CPM.bw"))
-      row[[paste0(label, " | spike-in BigWig")]] <- file.path(bam_dir, paste0(sample, "_fragments.spikein.bw"))
+      if (backend == "nfcore") {
+        id <- targets$published_id[match(sample, targets$codespring_sample)]
+        hit <- tracks[which(track_ids == id)]
+        row[[paste0(label, " | nf-core BigWig")]] <- if (length(hit) == 1L) hit[[1]] else NA_character_
+      } else {
+        row[[paste0(label, " | CPM BigWig")]] <- file.path(bam_dir, paste0(sample, "_fragments.CPM.bw"))
+        row[[paste0(label, " | spike-in BigWig")]] <- file.path(bam_dir, paste0(sample, "_fragments.spikein.bw"))
+      }
     }
     row
   })

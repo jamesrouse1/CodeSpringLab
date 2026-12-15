@@ -15,7 +15,7 @@ set -euo pipefail
 # the long-lived CodeSpringApp web process on a login node.
 #
 # Arguments:
-#   engine task object_path output_path value scanpy_container_path
+#   engine task object_path output_path value scanpy_container_path [object_version]
 
 engine="${1:?engine is required}"
 task="${2:?task is required}"
@@ -23,6 +23,7 @@ object_path="${3:?object path is required}"
 output_path="${4:?output path is required}"
 value="${5:-}"
 scanpy_container_path="${6:-${CSL_SCANPY_SIF:-}}"
+object_version="${7:-}"
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 [[ -r "$object_path" ]] || { echo "ERROR: Object is not readable: $object_path" >&2; exit 2; }
@@ -50,7 +51,7 @@ case "${engine,,}" in
     export R_PROFILE_USER="${CSL_R_PROFILE_USER:-/dev/null}"
     if [[ "$task" == "gene" ]]; then
       [[ -n "$value" ]] || { echo "ERROR: A gene is required." >&2; exit 2; }
-      Rscript "$script_dir/extract_seurat_marker_expression.R" "$object_path" "$value" "$output_path"
+      Rscript "$script_dir/extract_seurat_marker_expression.R" "$object_path" "$value" "$output_path" "$object_version"
     elif [[ "$task" == "genes" ]]; then
       Rscript "$script_dir/list_seurat_genes.R" "$object_path" "$output_path"
     else
@@ -64,7 +65,7 @@ case "${engine,,}" in
     [[ -x "$singularity_executable" ]] || { echo "ERROR: Singularity is unavailable." >&2; exit 2; }
     [[ -r "$scanpy_container_path" ]] || { echo "ERROR: Scanpy container is unavailable: $scanpy_container_path" >&2; exit 2; }
     helper="$script_dir/extract_h5ad_marker_expression.py"
-    helper_args=("$object_path" "$value" "$output_path")
+    helper_args=("$object_path" "$value" "$output_path" "$object_version")
     if [[ "$task" == "genes" ]]; then
       helper="$script_dir/list_h5ad_genes.py"
       helper_args=("$object_path" "$output_path")

@@ -13,4 +13,4 @@ if [[ ! -s "$runner" ]]; then
   exit 2
 fi
 
-source "$runner" "$1" "$2" "$3" "$4"
+source "$runner" "$1" "$2" "$3" "$4" "${6:-native}"
