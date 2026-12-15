@@ -973,8 +973,14 @@ download_filename <- function(prefix, ext = "csv") {
   paste0(clean_project, "_", clean_prefix, "_", format(Sys.Date(), "%Y%m%d"), ".", ext)
 }
 
-volcano_export_size <- c(7, 6)
-heatmap_export_size <- c(8, 7)
+comparison_figure_size <- c(8, 5.5)
+
+comparison_figure_inches <- function(width, height, defaults) {
+  inches <- c(value_or(width, defaults[[1L]]), value_or(height, defaults[[2L]]))
+  validate(need(length(inches) == 2L && all(is.finite(inches) & inches >= 2 & inches <= 24),
+                "Choose a width and height from 2 to 24 inches."))
+  inches
+}
 
 plot_export_controls <- function(id, size = NULL) {
   prefix <- paste0("export_", id, "_")
@@ -1603,18 +1609,18 @@ heatmap_font_family <- function(style) {
 volcano_palette_colors <- function(style) {
   style <- value_or(style, "publication")
   if (identical(style, "minimal")) {
-    return(c(nonsig = "#b8bec6", up = "#d95f02", down = "#1b9e77", selected = "#111111"))
+    return(c(nonsig = "#b8bec6", up = "#d95f02", down = "#1b9e77"))
   }
   if (identical(style, "colorblind")) {
-    return(c(nonsig = "#b9b9b9", up = "#d55e00", down = "#0072b2", selected = "#000000"))
+    return(c(nonsig = "#b9b9b9", up = "#d55e00", down = "#0072b2"))
   }
   if (identical(style, "dark")) {
-    return(c(nonsig = "#667085", up = "#ff6b6b", down = "#4dabf7", selected = "#ffffff"))
+    return(c(nonsig = "#667085", up = "#ff6b6b", down = "#4dabf7"))
   }
   if (identical(style, "soft")) {
-    return(c(nonsig = "#c8cdd4", up = "#c44e52", down = "#4c72b0", selected = "#2f2f2f"))
+    return(c(nonsig = "#c8cdd4", up = "#c44e52", down = "#4c72b0"))
   }
-  c(nonsig = "#aeb6c2", up = "#b2182b", down = "#2166ac", selected = "#111111")
+  c(nonsig = "#aeb6c2", up = "#b2182b", down = "#2166ac")
 }
 
 volcano_theme_options <- function(style) {
@@ -1665,76 +1671,88 @@ draw_volcano_plot <- function(plot_df, label_rows, title, p_col, p_cutoff, lfc_c
   pal <- volcano_palette_colors(palette_style)
   theme <- volcano_theme_options(style)
   label_hits <- plot_df[label_rows, , drop = FALSE]
+  # Keep highlighted points visible above the background genes in dense comparisons.
+  plot_df <- plot_df[order(plot_df$status != "Other"), , drop = FALSE]
+  x_title <- expression(log[2]~"fold change")
+  y_title <- if (p_col == "padj") expression(-log[10]~"adjusted p-value") else expression(-log[10]~"p-value")
+  title <- paste(strwrap(title, width = max(18, floor(grDevices::dev.size("in")[1L] * 7))), collapse = "\n")
   if (!is.null(y_limits)) {
     visible <- label_hits$neg_log10_p >= y_limits[1] & label_hits$neg_log10_p <= y_limits[2]
     label_hits <- label_hits[visible, , drop = FALSE]
   }
 
-  if (requireNamespace("ggplot2", quietly = TRUE) && requireNamespace("ggrepel", quietly = TRUE)) {
+  if (requireNamespace("ggplot2", quietly = TRUE)) {
     plot_df$status <- factor(plot_df$status, levels = c("Down", "Other", "Up"))
     label_hits$status <- factor(label_hits$status, levels = c("Down", "Other", "Up"))
     p <- ggplot2::ggplot(
       plot_df,
       ggplot2::aes(x = log2FoldChange, y = neg_log10_p, color = status)
     )
-    p <- p + ggplot2::theme_classic(base_family = font_family)
+    p <- p + ggplot2::theme_classic(base_family = font_family, base_size = 11)
     if (!is.null(y_limits)) {
       p <- p + ggplot2::scale_y_continuous(expand = c(0, 0)) +
         ggplot2::coord_cartesian(ylim = y_limits)
     }
     if (isTRUE(show_grid)) {
-      p <- p + ggplot2::theme(panel.grid.major = ggplot2::element_line(color = theme$grid, linewidth = 0.25),
+      p <- p + ggplot2::theme(panel.grid.major.y = ggplot2::element_line(color = theme$grid, linewidth = 0.25),
                               panel.grid.minor = ggplot2::element_blank())
     } else {
       p <- p + ggplot2::theme(panel.grid = ggplot2::element_blank())
     }
     if (isTRUE(show_thresholds)) {
       p <- p +
-        ggplot2::geom_vline(xintercept = unique(c(-lfc_cutoff, lfc_cutoff)), color = "#7f8792", linetype = "dashed", linewidth = 0.45)
+        ggplot2::geom_vline(xintercept = unique(c(-lfc_cutoff, lfc_cutoff)), color = "#8a939a", linetype = "dashed", linewidth = 0.35)
       if (p_cutoff > 0) {
-        p <- p + ggplot2::geom_hline(yintercept = -log10(p_cutoff), color = "#7f8792", linetype = "dashed", linewidth = 0.45)
+        p <- p + ggplot2::geom_hline(yintercept = -log10(p_cutoff), color = "#8a939a", linetype = "dashed", linewidth = 0.35)
       }
     }
     p <- p +
-      ggplot2::geom_point(alpha = as.numeric(value_or(point_alpha, 0.72)), size = as.numeric(value_or(point_size, 2.5))) +
+      ggplot2::geom_point(alpha = point_alpha, size = point_size, shape = 16) +
       ggplot2::scale_color_manual(
         values = c("Down" = pal[["down"]], "Other" = pal[["nonsig"]], "Up" = pal[["up"]]),
-        breaks = c("Up", "Down")
+        breaks = c("Down", "Other", "Up"), labels = c(Down = "Downregulated", Other = "Other genes", Up = "Upregulated")
       ) +
       ggplot2::labs(
         title = title,
-        x = "log2 fold change",
-        y = paste0("-log10(", p_col, ")"),
+        x = x_title,
+        y = y_title,
         color = NULL
       ) +
       ggplot2::theme(
         plot.background = ggplot2::element_rect(fill = theme$bg, color = NA),
         panel.background = ggplot2::element_rect(fill = theme$bg, color = NA),
         axis.text = ggplot2::element_text(color = theme$axis),
-        axis.title = ggplot2::element_text(color = theme$fg, face = "bold"),
+        axis.line = ggplot2::element_line(color = theme$axis, linewidth = 0.35),
+        axis.ticks = ggplot2::element_line(color = theme$axis, linewidth = 0.35),
+        axis.title = ggplot2::element_text(color = theme$fg),
+        plot.title.position = "plot",
         plot.title = ggplot2::element_text(color = theme$fg, face = "bold", hjust = 0, size = 14),
+        plot.margin = ggplot2::margin(8, 12, 8, 8),
         legend.position = "top",
         legend.justification = "left",
         legend.text = ggplot2::element_text(color = theme$fg),
         legend.background = ggplot2::element_rect(fill = theme$bg, color = NA)
       )
-    if (nrow(label_hits)) {
+    if (nrow(label_hits) && requireNamespace("ggrepel", quietly = TRUE)) {
       p <- p + ggrepel::geom_text_repel(
         data = label_hits,
         ggplot2::aes(label = gene_label),
-        color = pal[["selected"]],
-        size = max(2.5, as.numeric(value_or(label_size, 2.5))),
-        box.padding = 0.55,
-        point.padding = 0.35,
+        color = theme$fg,
+        size = label_size, family = font_family,
+        box.padding = 0.35,
+        point.padding = 0.2,
         min.segment.length = 0,
         segment.color = "#7f8792",
-        segment.alpha = 0.75,
-        segment.size = 0.3,
+        segment.alpha = 0.7,
+        segment.size = 0.25,
         max.overlaps = Inf,
         seed = 8,
         force = 2.5,
         force_pull = 0.35
       )
+    } else if (nrow(label_hits)) {
+      p <- p + ggplot2::geom_text(data = label_hits, ggplot2::aes(label = gene_label),
+        vjust = -0.65, color = theme$fg, size = label_size, family = font_family)
     }
     print(p)
     return(invisible(p))
@@ -1755,9 +1773,9 @@ draw_volcano_plot <- function(plot_df, label_rows, title, p_col, p_cutoff, lfc_c
   ylim <- if (is.null(y_limits)) c(0, ylim[2] + ypad) else y_limits
   if (!is.null(y_limits)) par(yaxs = "i")
 
-  plot(x, y, type = "n", xlim = xlim, ylim = ylim, xlab = "log2 fold change",
-       ylab = paste0("-log10(", p_col, ")"), main = title, cex.main = 1.15, font.main = 2, bty = "l")
-  if (isTRUE(show_grid)) abline(h = pretty(ylim), v = pretty(xlim), col = theme$grid, lwd = 0.8)
+  plot(x, y, type = "n", xlim = xlim, ylim = ylim, xlab = x_title,
+       ylab = y_title, main = title, cex.main = 1.15, font.main = 2, bty = "l")
+  if (isTRUE(show_grid)) abline(h = pretty(ylim), col = theme$grid, lwd = 0.8)
   if (isTRUE(show_thresholds)) {
     abline(v = c(-lfc_cutoff, lfc_cutoff), col = "#7f8792", lty = 2, lwd = 1.1)
     if (p_cutoff > 0) abline(h = -log10(p_cutoff), col = "#7f8792", lty = 2, lwd = 1.1)
@@ -1765,14 +1783,15 @@ draw_volcano_plot <- function(plot_df, label_rows, title, p_col, p_cutoff, lfc_c
   cols <- rep(pal[["nonsig"]], nrow(plot_df))
   cols[plot_df$status == "Up"] <- pal[["up"]]
   cols[plot_df$status == "Down"] <- pal[["down"]]
-  points(x, y, pch = 16, col = adjustcolor(cols, alpha.f = as.numeric(value_or(point_alpha, 0.72))), cex = as.numeric(value_or(point_size, 2.5)))
+  points(x, y, pch = 16, col = adjustcolor(cols, alpha.f = point_alpha), cex = point_size / 2)
   if (nrow(label_hits)) {
     text(label_hits$log2FoldChange, label_hits$neg_log10_p, labels = label_hits$gene_label,
-         pos = 3, cex = as.numeric(value_or(label_size, 2.5)), col = pal[["selected"]], xpd = if (is.null(y_limits)) NA else FALSE)
+         pos = 3, cex = label_size / 4, col = theme$fg, xpd = FALSE)
   }
-  visible <- intersect(c("Up", "Down"), plot_df$status)
-  if (length(visible)) legend("topright", legend = visible,
-      col = pal[tolower(visible)], pch = 16, bty = "n", text.col = theme$fg, cex = 0.85)
+  visible <- intersect(c("Down", "Other", "Up"), plot_df$status)
+  legend("topright", legend = c(Down = "Downregulated", Other = "Other genes", Up = "Upregulated")[visible],
+      col = c(Down = pal[["down"]], Other = pal[["nonsig"]], Up = pal[["up"]])[visible],
+      pch = 16, bty = "n", text.col = theme$fg, cex = 0.85)
 }
 
 make_enrichr_gene_lists <- function(df, p_col, p_cutoff, lfc_cutoff, gene_map = NULL) {
@@ -2118,7 +2137,7 @@ app_tabs <- list(
               div(class = "volcano-cutoffs",
                 numericInput("volcano_label_p_cutoff", "Maximum p-value", value = 0.05, min = 0, max = 1, step = "any"),
                 numericInput("volcano_label_lfc_cutoff", "Minimum |log2FC|", value = 1, min = 0, step = "any")),
-              numericInput("volcano_max_labels", "Maximum labels", value = 20, min = 0, max = 100, step = 1)
+              numericInput("volcano_max_labels", "Maximum labels", value = 8, min = 0, max = 100, step = 1)
             )),
           tags$fieldset(class = "volcano-control-group",
             tags$legend("Y-axis range"),
@@ -2139,15 +2158,15 @@ app_tabs <- list(
               "Volcano colors",
               choices = c("Publication" = "publication", "Minimal" = "minimal", "Dark" = "dark", "Colorblind" = "colorblind", "Soft" = "soft"),
               selected = "publication", selectize = FALSE),
-            numericInput("volcano_point_size", "Point size", value = 2.5, min = 0.2, max = 8, step = 0.1),
+            numericInput("volcano_point_size", "Point size", value = 1.4, min = 0.2, max = 8, step = 0.1),
             numericInput("volcano_point_alpha", "Point opacity", value = 0.72, min = 0.1, max = 1, step = 0.05),
-            numericInput("volcano_label_size", "Label size", value = 2.5, min = 0.5, max = 8, step = 0.1),
+            numericInput("volcano_label_size", "Label size", value = 3, min = 0.5, max = 8, step = 0.1),
             selectInput(
               "volcano_font_family",
               "Font family",
               choices = c("Sans" = "sans", "Serif" = "serif", "Mono" = "mono"),
               selected = "sans", selectize = FALSE),
-            checkboxInput("volcano_show_grid", "Show grid", value = TRUE))
+            checkboxInput("volcano_show_grid", "Show grid", value = FALSE))
         ),
         conditionalPanel(
           "input.plot_subtab == 'Heatmap'",
@@ -2213,7 +2232,9 @@ app_tabs <- list(
           selectInput("heatmap_col_font_size", "Sample label size", choices = c("Small" = 8, "Medium" = 10, "Large" = 12, "XL" = 14), selected = 10, selectize = FALSE),
           selectInput("heatmap_col_angle", "Sample label angle", choices = c("0" = "0", "45" = "45", "90" = "90", "315" = "315"), selected = "45", selectize = FALSE),
           checkboxInput("heatmap_show_row_names", "Show gene labels", value = TRUE),
-          checkboxInput("heatmap_show_col_names", "Show sample labels", value = TRUE),
+          selectInput("heatmap_show_col_names", "Sample labels",
+            choices = c("Show when they fit" = "auto", "Show all" = "show", "Hide" = "hide"),
+            selected = "auto", selectize = FALSE),
           checkboxInput("heatmap_show_annotation_names", "Show annotation track labels", value = FALSE),
           selectInput("heatmap_distance", "Clustering distance", choices = c("Euclidean" = "euclidean", "Correlation" = "correlation", "Manhattan" = "manhattan"), selected = "euclidean", selectize = FALSE),
           selectInput("heatmap_cluster_method", "Clustering method", choices = c("Complete" = "complete", "Average" = "average", "Single" = "single", "Ward D2" = "ward.D2"), selected = "complete", selectize = FALSE)
@@ -2227,13 +2248,13 @@ app_tabs <- list(
             div(class = "rna-figure rna-figure-standard", plotOutput("pca_plot", height = "100%")),
             conditionalPanel("output.rna_has_deseq_results", plot_export_controls("pca", c(8, 6)))),
           tabPanel("Volcano",
-            div(class = "rna-volcano-view",
-              div(class = "rna-figure", plotOutput("deg_volcano_plot", height = "100%")),
-              conditionalPanel("output.rna_has_deseq_results", plot_export_controls("volcano", volcano_export_size)))),
+            div(class = "rna-comparison-figure",
+              plotOutput("deg_volcano_plot", height = "auto"),
+              conditionalPanel("output.rna_has_deseq_results", plot_export_controls("volcano", comparison_figure_size)))),
           tabPanel("Heatmap",
-            div(class = "rna-heatmap-view",
-              div(class = "rna-figure", plotOutput("deg_heatmap_plot", height = "100%")),
-              conditionalPanel("output.rna_has_deseq_results", plot_export_controls("heatmap", heatmap_export_size))))
+            div(class = "rna-comparison-figure",
+              plotOutput("deg_heatmap_plot", height = "auto"),
+              conditionalPanel("output.rna_has_deseq_results", plot_export_controls("heatmap", comparison_figure_size))))
         )
       )
     )
@@ -2808,12 +2829,12 @@ ui <- fluidPage(
       .volcano-options[open] summary { margin-bottom: 12px; }
       .rna-figure { min-width: 0; padding: 8px; background: white; border: 1px solid #d2dfdd; border-radius: 12px; }
       .rna-figure-standard { height: clamp(350px, 58vh, 620px); }
-      .rna-volcano-view, .rna-heatmap-view { width: 100%; margin-inline: auto; }
-      .rna-volcano-view { max-width: 700px; }
-      .rna-heatmap-view { max-width: 720px; }
-      .rna-volcano-view > .rna-figure, .rna-heatmap-view > .rna-figure { width: 100%; }
-      .rna-volcano-view > .rna-figure { aspect-ratio: 7 / 6; min-height: 320px; }
-      .rna-heatmap-view > .rna-figure { aspect-ratio: 8 / 7; min-height: 400px; }
+      .rna-comparison-figure { width: 100%; max-width: 768px; margin: 10px auto 0; }
+      .rna-comparison-figure > .shiny-plot-output img {
+        display: block; max-width: 100%; height: auto; margin: auto;
+        border: 0; border-radius: 0; box-shadow: none;
+      }
+      .rna-comparison-figure .plot-export { margin-top: 10px; border-top: 1px solid #dce4e6; }
       .rna-figure .shiny-plot-output img { display: block; max-width: 100%; height: auto; margin: auto; }
       .plot-export { display: grid; gap: 10px; padding: 12px 0; }
       .plot-export-actions { display: flex; flex-wrap: wrap; gap: 8px; }
@@ -3001,17 +3022,13 @@ server <- function(input, output, session) {
     settings <- function() {
       format <- value_or(input[[paste0(prefix, "format")]], "png")
       validate(need(format %in% c("png", "pdf"), "Choose PNG or PDF."))
-      defaults <- default_size()
-      width <- value_or(input[[paste0(prefix, "width")]], defaults[[1]])
-      height <- value_or(input[[paste0(prefix, "height")]], defaults[[2]])
+      inches <- comparison_figure_inches(input[[paste0(prefix, "width")]], input[[paste0(prefix, "height")]], default_size())
       dpi <- value_or(input[[paste0(prefix, "dpi")]], 300)
-      validate(need(all(is.finite(c(width, height))) && all(c(width, height) >= 2 & c(width, height) <= 24),
-                    "Choose a width and height from 2 to 24 inches."))
       if (identical(format, "png")) {
         validate(need(is.finite(dpi) && dpi >= 72 && dpi <= 600, "Choose a PNG resolution from 72 to 600 DPI."),
-                 need(width * height * dpi^2 <= 45e6, "Reduce the PNG size or resolution, or choose PDF."))
+                 need(prod(inches) * dpi^2 <= 45e6, "Reduce the PNG size or resolution, or choose PDF."))
       }
-      list(format = format, width = width, height = height, dpi = dpi)
+      list(format = format, width = inches[[1L]], height = inches[[2L]], dpi = dpi)
     }
     filename <- function() {
       format <- settings()$format
@@ -3023,16 +3040,13 @@ server <- function(input, output, session) {
     }
     write_plot <- function(path) {
       options <- settings()
-      if (identical(options$format, "pdf")) {
-        pdf_device <- if (capabilities("cairo")) grDevices::cairo_pdf else grDevices::pdf
-        pdf_device(path, width = options$width, height = options$height)
-      } else if (capabilities("cairo")) {
-        grDevices::png(path, width = options$width, height = options$height, units = "in", res = options$dpi, type = "cairo")
-      } else if (requireNamespace("ragg", quietly = TRUE)) {
-        ragg::agg_png(path, width = options$width, height = options$height, units = "in", res = options$dpi)
-      } else {
-        grDevices::png(path, width = options$width, height = options$height, units = "in", res = options$dpi)
+      if (identical(options$format, "png")) {
+        # Use the same raster device and initialization as renderPlot().
+        return(shiny::plotPNG(draw, filename = path, width = round(options$width * options$dpi),
+                              height = round(options$height * options$dpi), res = options$dpi))
       }
+      pdf_device <- if (capabilities("cairo")) grDevices::cairo_pdf else grDevices::pdf
+      pdf_device(path, width = options$width, height = options$height)
       device <- grDevices::dev.cur()
       on.exit(grDevices::dev.off(device), add = TRUE)
       draw()
@@ -4266,8 +4280,7 @@ server <- function(input, output, session) {
       if (!file.exists(path)) {
         return(status_box(sprintf("This comparison has not been tested: %s vs %s.", input$plot_treatment, input$plot_control), "error"))
       }
-      label_text <- if (identical(plot_effective_label_mode(), "gene_name")) "gene names" else "gene IDs"
-      status_box(sprintf("Plotting %s vs %s using %s (%s).", input$plot_treatment, input$plot_control, input$plot_compare_col, label_text), "info")
+      NULL
     })
 
     deg_norm_counts_df <- reactive({
@@ -4498,22 +4511,16 @@ server <- function(input, output, session) {
         y_limits = vp$y_limits,
         style = value_or(input$volcano_style, "publication"),
         palette_style = value_or(input$volcano_palette, "publication"),
-        point_size = value_or(input$volcano_point_size, 2.5),
+        point_size = value_or(input$volcano_point_size, 1.4),
         point_alpha = value_or(input$volcano_point_alpha, 0.72),
-        label_size = value_or(input$volcano_label_size, 2.5),
+        label_size = value_or(input$volcano_label_size, 3),
         show_thresholds = isTRUE(input$volcano_show_thresholds),
         show_grid = isTRUE(input$volcano_show_grid),
-        font_family = heatmap_font_family(input$volcano_font_family)
+        font_family = value_or(input$volcano_font_family, "sans")
       )
     }
 
     draw_current_volcano <- function() render_current_volcano(volcano_plot_state())
-    output$deg_volcano_plot <- renderPlot(draw_current_volcano(), res = 96)
-    register_plot_export("volcano", draw_current_volcano, function() {
-      paste("volcano", input$plot_compare_col, input$plot_treatment, "vs", input$plot_control,
-            plot_effective_label_mode(), sep = "_")
-    }, function() volcano_export_size)
-
     heatmap_selected_genes <- reactive({
       if (identical(input$heatmap_gene_mode, "manual")) {
         return(value_or(input$heatmap_genes, character(0)))
@@ -4635,35 +4642,120 @@ server <- function(input, output, session) {
 
     draw_current_heatmap <- function() {
       hp <- heatmap_plot_state()
+      validate(need(ncol(hp$mat) > 0L, "No expression columns match the samples in this comparison."))
       heatmap_theme <- value_or(input$heatmap_theme, "publication")
       hm_colors <- heatmap_palette_colors(input$heatmap_palette, heatmap_theme)
-      pheatmap::pheatmap(
+      label_size <- as.numeric(value_or(input$heatmap_col_font_size, 10))
+      gene_size <- as.numeric(value_or(input$heatmap_row_font_size, 9))
+      family <- heatmap_font_family(input$heatmap_font_family)
+      angle <- value_or(input$heatmap_col_angle, "45")
+      labels <- value_or(input$heatmap_show_col_names, "auto")
+      show_samples <- isTRUE(labels) || identical(labels, "show")
+      if (identical(labels, "auto")) {
+        # Allow space for the dendrogram, legends and gene labels before fitting sample labels.
+        usable_width <- 0.8 * grDevices::dev.size("in")[[1]]
+        if (isTRUE(input$heatmap_show_row_names)) {
+          usable_width <- usable_width - max(graphics::strwidth(rownames(hp$mat), units = "in", cex = gene_size / graphics::par("ps"), family = family))
+        }
+        theta <- as.numeric(angle) * pi / 180
+        text_width <- max(graphics::strwidth(colnames(hp$mat), units = "in", cex = label_size / graphics::par("ps"), family = family))
+        # At an angle, parallel labels stay clear when their baselines are a line-height apart.
+        label_space <- if (abs(sin(theta)) < 0.01) text_width else label_size / (72 * abs(sin(theta)))
+        show_samples <- ncol(hp$mat) == 1 || usable_width / ncol(hp$mat) >= label_space * 1.15
+      }
+      annotation_colors <- lapply(hp$ann_col, function(values) {
+        if (is.numeric(values)) return(grDevices::hcl.colors(5, "YlGnBu", rev = TRUE))
+        levels <- sort(unique(as.character(values[!is.na(values)])))
+        palette <- c("#46768a", "#dc9a5d", "#568674", "#9077a2", "#b69a51", "#b77882", "#6985ad", "#637478")
+        if (length(levels) > length(palette)) palette <- grDevices::hcl.colors(length(levels), "Dark 3")
+        stats::setNames(head(palette, length(levels)), levels)
+      })
+      scale_label <- if (isTRUE(input$heatmap_scale_rows)) "Row z-score" else if (identical(input$heatmap_source, "rsem")) "RSEM TPM" else "Normalized counts"
+      contrast <- paste(input$plot_treatment, "vs", input$plot_control)
+      heading <- paste(strwrap(contrast, width = max(18, floor(grDevices::dev.size("in")[[1]] * 7))), collapse = "\n")
+      subtitle <- sprintf("%s  |  %d %s", scale_label, ncol(hp$mat), if (ncol(hp$mat) == 1L) "sample" else "samples")
+      chart <- pheatmap::pheatmap(
         hp$mat,
+        main = paste(heading, subtitle, sep = "\n"),
         annotation_col = hp$ann_col,
+        annotation_colors = annotation_colors,
         cluster_rows = isTRUE(input$heatmap_cluster_rows) && nrow(hp$mat) > 1L,
         cluster_cols = isTRUE(input$heatmap_cluster_cols) && ncol(hp$mat) > 1L,
+        treeheight_row = 32, treeheight_col = 32,
         scale = "none",
-        fontsize = as.numeric(value_or(input$heatmap_col_font_size, 10)),
-        fontsize_row = as.numeric(value_or(input$heatmap_row_font_size, 9)),
-        fontsize_col = as.numeric(value_or(input$heatmap_col_font_size, 10)),
-        fontfamily = heatmap_font_family(input$heatmap_font_family),
-        angle_col = value_or(input$heatmap_col_angle, "45"),
+        fontsize = 10,
+        fontsize_row = gene_size, fontsize_col = label_size,
+        fontfamily = family, angle_col = angle,
         show_rownames = isTRUE(input$heatmap_show_row_names),
-        show_colnames = isTRUE(input$heatmap_show_col_names),
+        show_colnames = show_samples,
         annotation_names_col = isTRUE(input$heatmap_show_annotation_names),
         clustering_distance_rows = value_or(input$heatmap_distance, "euclidean"),
         clustering_distance_cols = value_or(input$heatmap_distance, "euclidean"),
         clustering_method = value_or(input$heatmap_cluster_method, "complete"),
         border_color = heatmap_border_color(input$heatmap_border_style, heatmap_theme),
         color = hm_colors,
-        breaks = heatmap_color_breaks(hp$mat, hm_colors)
+        breaks = heatmap_color_breaks(hp$mat, hm_colors),
+        silent = TRUE
       )
+      grid::grid.newpage()
+      # The label row can extend outside the matrix: a 45-degree label ends
+      # at its column centre, even if that puts its first letter off the page.
+      matrix_col <- chart$gtable$layout$l[match("matrix", chart$gtable$layout$name)]
+      width <- grid::convertWidth(chart$gtable$widths, "in", valueOnly = TRUE)
+      pad <- c(left = 5, right = 5) / 72
+      if (show_samples) {
+        col_names <- chart$gtable$grobs[[match("col_names", chart$gtable$layout$name)]]
+        centres <- as.numeric(col_names$x)
+        x <- sum(width[seq_len(matrix_col - 1L)]) + centres * width[matrix_col]
+        txt <- graphics::strwidth(col_names$label, units = "in", cex = label_size / graphics::par("ps"), family = family)
+        theta <- as.numeric(angle) * pi / 180
+        horizontal <- txt * cos(theta)
+        left <- pmax(col_names$hjust * horizontal, -(1 - col_names$hjust) * horizontal)
+        right <- pmax((1 - col_names$hjust) * horizontal, -col_names$hjust * horizontal)
+        # Allow for the font's height projected onto the x-axis, too.
+        edge <- (5 + label_size * abs(sin(theta))) / 72
+        page_width <- grDevices::dev.size("in")[[1]]
+        pad["left"] <- max(pad["left"], (edge + left - x + centres * pad["right"]) / (1 - centres))
+        pad["right"] <- max(pad["right"], (edge + right + x - page_width + (1 - centres) * pad["left"]) / centres)
+      }
+      # Keep a drawable matrix on small custom exports, even with very long IDs.
+      pad <- pad * min(1, max(0, width[matrix_col] / 2) / sum(pad))
+      chart$gtable$widths[matrix_col] <- chart$gtable$widths[matrix_col] - grid::unit(sum(pad), "in")
+      chart$gtable <- gtable::gtable_add_cols(chart$gtable, grid::unit(pad["left"], "in"), pos = 0)
+      chart$gtable <- gtable::gtable_add_cols(chart$gtable, grid::unit(pad["right"], "in"))
+      # pheatmap reserves two title lines above the matrix. Use the full figure
+      # width so long contrasts do not compete with row labels and legends.
+      title <- match("main", chart$gtable$layout$name)
+      chart$gtable$layout$l[title] <- 1L
+      chart$gtable$layout$r[title] <- length(chart$gtable$widths)
+      title_grob <- grid::textGrob(heading, x = grid::unit(5, "pt"), y = grid::unit(1, "npc") - grid::unit(3, "pt"),
+        just = c("left", "top"), gp = grid::gpar(fontfamily = family, fontface = "bold", fontsize = 14, col = "#202936"))
+      chart$gtable$grobs[[title]] <- grid::grobTree(
+        title_grob,
+        grid::textGrob(subtitle, x = title_grob$x, y = title_grob$y - grid::grobHeight(title_grob) - grid::unit(4, "pt"), just = c("left", "top"),
+          gp = grid::gpar(fontfamily = family, fontsize = 10, col = "#475569")))
+      grid::grid.draw(chart$gtable)
+      invisible(NULL)
     }
-    output$deg_heatmap_plot <- renderPlot(draw_current_heatmap(), res = 96)
-    register_plot_export("heatmap", draw_current_heatmap, function() {
-      paste("heatmap", input$plot_compare_col, input$plot_treatment, "vs", input$plot_control,
-            plot_effective_label_mode(), sep = "_")
-    }, function() heatmap_export_size)
+    # Use the same physical dimensions for the preview and export. CSS scales
+    # the complete preview on narrow screens without recomputing the layout.
+    register_comparison_figure <- function(id, draw) {
+      force(id)
+      force(draw)
+      prefix <- paste0("export_", id, "_")
+      pixels <- reactive(round(96 * comparison_figure_inches(input[[paste0(prefix, "width")]],
+        input[[paste0(prefix, "height")]], comparison_figure_size)))
+      output[[paste0("deg_", id, "_plot")]] <- renderPlot(draw(), res = 96, execOnResize = TRUE,
+        width = function() pixels()[1L], height = function() pixels()[2L],
+        alt = reactive(sprintf("%s for %s vs %s", if (id == "volcano") "Volcano plot" else "Expression heatmap",
+                               input$plot_treatment, input$plot_control)))
+      register_plot_export(id, draw, function() {
+        paste(id, input$plot_compare_col, input$plot_treatment, "vs", input$plot_control,
+              plot_effective_label_mode(), sep = "_")
+      }, function() comparison_figure_size)
+    }
+    register_comparison_figure("volcano", draw_current_volcano)
+    register_comparison_figure("heatmap", draw_current_heatmap)
   }
 
   {

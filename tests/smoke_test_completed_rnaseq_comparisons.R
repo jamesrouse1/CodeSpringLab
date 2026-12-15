@@ -129,6 +129,33 @@ stopifnot(
 
 # Exercise the real reactive and export with opposing color and label cutoffs.
 shiny::testServer(app_env$server, {
+  check_comparison_figure <- function(id) {
+    prefix <- paste0("export_", id, "_")
+    setting <- function(field, value) do.call(session$setInputs, setNames(list(value), paste0(prefix, field)))
+    download <- function() output[[paste0(prefix, "download")]]
+    setting("format", "png")
+    setting("dpi", 96)
+    preview <- output[[paste0("deg_", id, "_plot")]]
+    stopifnot(preview$width == 768, preview$height == 528)
+    png <- download()
+    displayed <- jsonlite::base64_dec(sub("^data:image/png;base64,", "", preview$src))
+    if (requireNamespace("png", quietly = TRUE)) {
+      pixels <- png::readPNG(png)
+      stopifnot(identical(png::readPNG(displayed), pixels), min(pixels) < 0.5)
+    }
+    setting("dpi", 300)
+    header <- readBin(download(), "raw", 24)
+    stopifnot(identical(readBin(header[17:24], "integer", 2, size = 4, endian = "big"), c(2400L, 1650L)))
+    setting("format", "pdf")
+    pdf <- download()
+    stopifnot(identical(rawToChar(readBin(pdf, "raw", 4)), "%PDF"))
+    if (nzchar(Sys.which("pdfinfo"))) {
+      info <- system2("pdfinfo", shQuote(pdf), stdout = TRUE, env = "LC_ALL=C")
+      stopifnot(any(grepl("^Pages:[[:space:]]+1$", info)),
+                any(grepl("^Page size:[[:space:]]+576 x 396 pts", info)))
+    }
+    setting("format", "png")
+  }
   stopifnot(identical(unique(rna_files_filtered()$Tool), "STAR"))
   session$setInputs(rna_file_tool = "DESeq2", rna_file_sample = "S1")
   stopifnot(identical(unique(rna_files_filtered()$Tool), "DESeq2"), all(rna_files_filtered()$Sample == "Project-level"))
@@ -166,6 +193,7 @@ shiny::testServer(app_env$server, {
   state <- volcano_plot_state()
   stopifnot(identical(state$plot_df$gene_label[state$label_rows], "D"), nzchar(output$deg_volcano_plot$src))
   stopifnot(is.null(state$y_limits))
+  check_comparison_figure("volcano")
   session$setInputs(volcano_auto_y = FALSE, volcano_y_min = 0.5, volcano_y_max = 2.5,
                     export_volcano_filename = "fixture_export", export_volcano_format = "png",
                     export_volcano_width = 7.6, export_volcano_height = 6.4, export_volcano_dpi = 100)
@@ -226,6 +254,7 @@ shiny::testServer(app_env$server, {
   stopifnot(file.exists(file.path(data_dir, "figures", "fixture_PCA.pdf")))
   session$setInputs(plot_subtab = "Heatmap", heatmap_gene_mode = "manual", heatmap_genes = c("A", "B"),
                     export_heatmap_filename = "fixture_heatmap")
+  check_comparison_figure("heatmap")
   stopifnot(nzchar(output$deg_heatmap_plot$src), basename(output$export_heatmap_download) == "fixture_heatmap.png")
   session$setInputs(export_heatmap_save = 1L)
   stopifnot(file.exists(file.path(data_dir, "figures", "fixture_heatmap.png")))
