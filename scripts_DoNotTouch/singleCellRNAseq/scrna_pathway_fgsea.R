@@ -63,7 +63,6 @@ rank_table <- rank_table[order(abs(rank_table$rank), decreasing = TRUE), , drop 
 rank_table <- rank_table[!duplicated(rank_table$gene), , drop = FALSE]
 ranks <- setNames(rank_table$rank, rank_table$gene)
 comparison_slug <- sub("\\.tsv$", "", basename(de_path))
-comparison_slug <- sub("^(pseudobulk_DESeq2|cell_level_Wilcoxon)__", "", comparison_slug)
 comparison_slug <- gsub("[^A-Za-z0-9_.-]+", "_", comparison_slug)
 if (!nzchar(comparison_slug)) comparison_slug <- "comparison"
 species <- tolower(get("pathway_species", "human"))
@@ -137,18 +136,22 @@ provenance <- data.frame(
   ranked_genes = length(ranks),
   mapping_note = mapping_note,
   differential_expression_file = normalizePath(de_path, winslash = "/", mustWork = TRUE),
+  comparison = if (NROW(de) && "comparison" %in% names(de)) as.character(de$comparison[[1]]) else "",
+  population = if (NROW(de) && "population" %in% names(de)) as.character(de$population[[1]]) else "",
   rank_method = rank_method,
   generated = as.character(Sys.time()),
   stringsAsFactors = FALSE
 )
 utils::write.table(provenance, file.path(tables, paste0("pathway_source__", result_stem, ".tsv")), sep = "\t", row.names = FALSE, quote = FALSE)
-if (requireNamespace("ggplot2", quietly = TRUE) && NROW(result)) {
-  shown <- head(result[is.finite(result$padj) & is.finite(result$NES), , drop = FALSE], 20L)
-  if (NROW(shown)) {
-    shown$pathway <- factor(shown$pathway, levels = rev(shown$pathway))
-    jpplot_colors <- c("#90C3DD", "#C2E4EF", "#ECF7E1", "#FEF4AF", "#FDD484", "#FBA25B", "#F0653F", "#D42D26", "#A50026")
-    plot <- ggplot2::ggplot(shown, ggplot2::aes(x = NES, y = pathway, color = -log10(pmax(padj, 1e-300)))) + ggplot2::geom_point(size = 3) + ggplot2::scale_color_gradientn(colors = jpplot_colors, name = "−log10 FDR") + ggplot2::labs(x = "Normalized enrichment score", y = NULL, title = paste("Ranked pathway analysis —", library_name)) + ggplot2::theme_classic(base_size = 11) + ggplot2::theme(axis.text.y = ggplot2::element_text(size = 8), plot.title = ggplot2::element_text(face = "bold"))
-    ggplot2::ggsave(file.path(figures, paste0("pathway_fgsea_top20__", result_stem, ".png")), plot, width = 9, height = 6, dpi = 180)
-    ggplot2::ggsave(file.path(figures, "pathway_fgsea_top20.png"), plot, width = 9, height = 6, dpi = 180)
-  }
+specific_figure <- file.path(figures, paste0("pathway_fgsea_top20__", result_stem, ".png"))
+latest_figure <- file.path(figures, "pathway_fgsea_top20.png")
+shown <- head(result[is.finite(result$padj) & is.finite(result$NES), , drop = FALSE], 20L)
+if (requireNamespace("ggplot2", quietly = TRUE) && NROW(shown)) {
+  shown$pathway <- factor(shown$pathway, levels = rev(shown$pathway))
+  jpplot_colors <- c("#90C3DD", "#C2E4EF", "#ECF7E1", "#FEF4AF", "#FDD484", "#FBA25B", "#F0653F", "#D42D26", "#A50026")
+  plot <- ggplot2::ggplot(shown, ggplot2::aes(x = NES, y = pathway, color = -log10(pmax(padj, 1e-300)))) + ggplot2::geom_point(size = 3) + ggplot2::scale_color_gradientn(colors = jpplot_colors, name = "−log10 FDR") + ggplot2::labs(x = "Normalized enrichment score", y = NULL, title = paste("Ranked pathway analysis —", library_name)) + ggplot2::theme_classic(base_size = 11) + ggplot2::theme(axis.text.y = ggplot2::element_text(size = 8), plot.title = ggplot2::element_text(face = "bold"))
+  ggplot2::ggsave(specific_figure, plot, width = 9, height = 6, dpi = 180)
+  ggplot2::ggsave(latest_figure, plot, width = 9, height = 6, dpi = 180)
+} else {
+  unlink(c(specific_figure, latest_figure))
 }

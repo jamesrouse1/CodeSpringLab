@@ -198,6 +198,7 @@ read_params <- function(path) {
     signature_file = get("signature_file", ""),
     signature_species = tolower(get("signature_species", "auto")),
     signature_ortholog_file = get("signature_ortholog_file", ""),
+    de_replicate_column = get("de_replicate_column", "sample_id"),
     de_group_column = get("de_group_column", "condition"),
     de_reference = get("de_reference", ""),
     de_references = Filter(nzchar, strsplit(get("de_references", get("de_reference", "")), "||", fixed = TRUE)[[1]]),
@@ -1949,8 +1950,11 @@ if (identical(stage, "differential")) {
         if (length(count_layers) > 1L) subset_obj <- SeuratObject::JoinLayers(subset_obj, assay = "RNA", layers = "counts", new = "counts")
         counts <- Seurat::GetAssayData(subset_obj, assay = "RNA", layer = "counts")
         count_columns <- list(); design_rows <- list()
-        for (sample_id in unique(as.character(subset_obj$sample_id))) {
-          cells <- which(as.character(subset_obj$sample_id) == sample_id)
+        if (!params$de_replicate_column %in% names(subset_obj@meta.data)) stop("Missing biological sample field: ", params$de_replicate_column)
+        sample_ids <- as.character(subset_obj@meta.data[[params$de_replicate_column]])
+        if (anyNA(sample_ids) || any(!nzchar(trimws(sample_ids)))) stop("A cell is missing its biological sample ID.")
+        for (sample_id in unique(sample_ids)) {
+          cells <- which(sample_ids == sample_id)
           groups <- unique(as.character(subset_obj@meta.data[[analysis_group_column]][cells]))
           if (length(groups) != 1L) stop("Biological replicate ", sample_id, " contains multiple comparison-group values.")
           count_columns[[sample_id]] <- Matrix::rowSums(counts[, cells, drop = FALSE])

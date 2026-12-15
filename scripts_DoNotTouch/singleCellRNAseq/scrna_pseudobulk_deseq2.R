@@ -7,7 +7,13 @@ values <- setNames(as.character(params$value), as.character(params$key))
 get <- function(key, default = "") trimws(values[[key]] %||% default)
 `%||%` <- function(x, y) if (is.null(x) || !length(x) || is.na(x[[1]])) y else x
 method <- tolower(get("de_method", "both"))
-if (method %in% c("cell", "cell_level")) quit(save = "no", status = 0L)
+if (method %in% c("cell", "cell_level")) {
+  tables <- file.path(out_dir, "tables")
+  if (!file.copy(file.path(tables, "differential_jobs.tsv"), file.path(tables, "differential_results_manifest.tsv"), overwrite = TRUE)) {
+    stop("Could not publish the completed cell-level comparison manifest.")
+  }
+  quit(save = "no", status = 0L)
+}
 if (!requireNamespace("DESeq2", quietly = TRUE)) stop("Pseudobulk differential expression requires the DESeq2 R package in the CodeSpringLab R runtime.")
 save_pseudobulk_de_plots <- function(result, normalized, design, comparison, reference, file_slug, output_dir) {
   if (requireNamespace("ggplot2", quietly = TRUE)) {
@@ -21,14 +27,30 @@ save_pseudobulk_de_plots <- function(result, normalized, design, comparison, ref
   }
   genes <- head(as.character(result$gene[order(result$padj, -abs(result$log2FoldChange), na.last = TRUE)]), 30L)
   genes <- intersect(genes[nzchar(genes)], rownames(normalized))
-  if (length(genes) && requireNamespace("pheatmap", quietly = TRUE)) {
-    matrix <- as.matrix(normalized[genes, as.character(design$sample_id), drop = FALSE]); matrix <- log2(matrix + 1)
-    matrix <- t(scale(t(matrix))); matrix[!is.finite(matrix)] <- 0; matrix <- pmax(-2.5, pmin(2.5, matrix))
-    annotation <- data.frame(Group = factor(design$group, levels = c(reference, comparison)), row.names = as.character(design$sample_id))
+  if (length(genes) && requireNamespace("ggplot2", quietly = TRUE)) {
+    design <- design[order(match(design$group, c(reference, comparison)), design$sample_id), , drop = FALSE]
+    samples <- as.character(design$sample_id)
+    expression <- log2(as.matrix(normalized[genes, samples, drop = FALSE]) + 1)
+    scaled <- t(scale(t(expression)))
+    scaled[!is.finite(scaled)] <- 0
+    scaled[] <- pmax(-2.5, pmin(2.5, scaled))
+    if (nrow(scaled) > 1L) scaled <- scaled[stats::hclust(stats::dist(scaled))$order, , drop = FALSE]
+    heat <- as.data.frame(as.table(scaled), stringsAsFactors = FALSE)
+    names(heat) <- c("gene", "sample", "z")
+    heat$gene <- factor(heat$gene, levels = rev(rownames(scaled)))
+    heat$sample <- factor(heat$sample, levels = samples)
+    heat$group <- factor(design$group[match(heat$sample, samples)], levels = c(reference, comparison))
+    plot <- ggplot2::ggplot(heat, ggplot2::aes(x = .data$sample, y = .data$gene, fill = .data$z)) +
+      ggplot2::geom_tile() +
+      ggplot2::facet_grid(cols = ggplot2::vars(group), scales = "free_x", space = "free_x") +
+      ggplot2::scale_fill_gradient2(low = "#2166AC", mid = "#F7F7F7", high = "#C51B29", midpoint = 0, limits = c(-2.5, 2.5), name = "Row z-score") +
+      ggplot2::labs(title = paste0(comparison, " vs ", reference), subtitle = "Pseudobulk normalized expression by sample", x = NULL, y = NULL) +
+      ggplot2::theme_minimal(base_size = 11) +
+      ggplot2::theme(panel.grid = ggplot2::element_blank(), axis.text.x = ggplot2::element_text(angle = 45, hjust = 1),
+        plot.title = ggplot2::element_text(face = "bold"))
     path <- file.path(output_dir, paste0("heatmap__pseudobulk_DESeq2__", file_slug, ".png"))
-    grDevices::png(path, width = 1800, height = 1350, res = 180, type = "cairo")
-    pheatmap::pheatmap(matrix, cluster_rows = TRUE, cluster_cols = FALSE, annotation_col = annotation, color = grDevices::colorRampPalette(c("#2166AC", "#F7F7F7", "#C51B29"))(101), border_color = NA, main = paste0("Top differential genes: ", comparison, " vs ", reference))
-    grDevices::dev.off()
+    ggplot2::ggsave(path, plot, width = min(17, max(6.5, 3 + length(samples) * 0.55)),
+      height = max(4, 2.5 + length(genes) * 0.18), dpi = 180)
   }
   invisible(TRUE)
 }

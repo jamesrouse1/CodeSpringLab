@@ -191,6 +191,7 @@ def params_from(path: Path):
         "signature_file": get("signature_file", ""),
         "signature_species": get("signature_species", "auto").lower(),
         "signature_ortholog_file": get("signature_ortholog_file", ""),
+        "de_replicate_column": get("de_replicate_column", "sample_id"),
         "de_group_column": get("de_group_column", "condition"),
         "de_reference": get("de_reference", ""),
         "de_references": [x for x in get("de_references", get("de_reference", "")).split("||") if x],
@@ -1152,7 +1153,13 @@ def export_differential_inputs(adata, p, tables_dir: Path, out_dir: Path):
                 if counts is None:
                     raise ValueError("Raw counts are unavailable in layers['counts'] for pseudobulk DE.")
                 design_rows, matrices = [], []
-                for sample_id, cell_index in subset.obs.groupby("sample_id", observed=True).groups.items():
+                replicate_column = p.get("de_replicate_column", "sample_id")
+                if replicate_column not in subset.obs:
+                    raise ValueError(f"Missing biological sample field: {replicate_column}")
+                ids = subset.obs[replicate_column]
+                if ids.isna().any() or ids.astype(str).str.strip().eq("").any():
+                    raise ValueError("A cell is missing its biological sample ID.")
+                for sample_id, cell_index in subset.obs.groupby(replicate_column, observed=True).groups.items():
                     positions = subset.obs_names.get_indexer(cell_index)
                     sample_groups = subset.obs.iloc[positions][analysis_group_column].astype(str).unique()
                     if len(sample_groups) != 1:

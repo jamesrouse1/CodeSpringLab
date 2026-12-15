@@ -27,3 +27,29 @@ for (n in c(8L, 1L)) {
     identical(readBin(path, "raw", n = 8L), as.raw(c(137, 80, 78, 71, 13, 10, 26, 10))))
 }
 cat("Cell-level DE figures generated for multiple genes and a single gene.\n")
+
+script <- file.path(repo, "scripts_DoNotTouch", "singleCellRNAseq", "scrna_pseudobulk_deseq2.R")
+for (expr in parse(file = script)) {
+  if (is.call(expr) && identical(expr[[1]], as.name("<-")) && identical(expr[[2]], as.name("save_pseudobulk_de_plots"))) eval(expr, helpers)
+}
+design <- data.frame(sample_id = paste0("S", 1:6), group = rep(c("Control", "Treatment"), 3))
+bulk <- as.data.frame(matrix(1:48, nrow = 8, dimnames = list(rownames(obj), design$sample_id)))
+result <- data.frame(gene = rownames(bulk), log2FoldChange = de$avg_log2FC, padj = de$p_val_adj)
+for (n in c(8L, 1L)) {
+  helpers$save_pseudobulk_de_plots(head(result, n), bulk, design, "Treatment", "Control", as.character(n), plots)
+  path <- file.path(plots, paste0("heatmap__pseudobulk_DESeq2__", n, ".png"))
+  stopifnot(file.size(path) > 2000, identical(readBin(path, "raw", n = 8L), as.raw(c(137, 80, 78, 71, 13, 10, 26, 10))))
+}
+cat("Pseudobulk heatmaps retain sample and gene dimensions for multiple genes and a single gene.\n")
+
+# A cell-only rerun must publish its own manifest, even after a pseudobulk run.
+tables <- file.path(plots, "tables")
+dir.create(tables)
+manifest <- file.path(tables, "differential_results_manifest.tsv")
+jobs <- file.path(tables, "differential_jobs.tsv")
+writeLines(c("comparison\tcell_result_file", "previous\told.tsv"), manifest)
+writeLines(c("comparison\tcell_result_file", "current\tcell_level_Wilcoxon__current.tsv"), jobs)
+params <- file.path(plots, "parameters.tsv")
+writeLines(c("key\tvalue", "de_method\tcell"), params)
+status <- system2(file.path(R.home("bin"), "Rscript"), shQuote(c(script, plots, params)))
+stopifnot(status == 0, identical(readLines(manifest), readLines(jobs)))
