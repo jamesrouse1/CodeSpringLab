@@ -472,7 +472,12 @@ cutadapt_reads_available <- function(sample, files) {
   }
   # An imported design may contain only a sample ID.
   stems <- sub(fastq_suffix, "", basename(files), ignore.case = TRUE)
-  has_mate <- function(read) any(qc_read_stems(sample, read, reads) %in% stems)
+  has_mate <- function(read) {
+    suffix <- paste0("[._-]", read, "([._-]?[0-9]*)?$")
+    matches <- stems[grepl(suffix, stems, ignore.case = TRUE)]
+    any(sub(suffix, "", matches, ignore.case = TRUE) == sample) ||
+      (read == "R1" && sample %in% stems)
+  }
   has_mate("R1") && (!isTRUE(config_value("paired_end", FALSE)) || has_mate("R2"))
 }
 

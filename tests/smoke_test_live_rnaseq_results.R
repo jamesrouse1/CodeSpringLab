@@ -14,6 +14,12 @@ Sys.setenv(RNASEQ_SHINY_CONFIG = config)
 viewer <- new.env(parent = globalenv())
 sys.source(file.path(repo, "scripts_DoNotTouch", "Shiny", "app_server.R"), envir = viewer)
 
+# Imports can have sample IDs without filenames in the design.
+viewer$config_env$paired_end <- TRUE
+stopifnot(viewer$cutadapt_reads_available("Legacy", c("Legacy-R1.fq.gz", "Legacy-R2.fq.gz")),
+          !viewer$cutadapt_reads_available("Legacy", c("Legacy-R1.fq.gz", "Legacy2-R2.fq.gz")))
+rm("paired_end", envir = viewer$config_env)
+
 shiny::testServer(viewer$server, {
   session$setInputs(web_main_tabs = "Results Explorer", main_tabs = "QC")
   stopifnot(grepl("not been generated", output$star_status_ui$html))
