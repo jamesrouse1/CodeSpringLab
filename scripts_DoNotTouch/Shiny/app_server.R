@@ -973,7 +973,8 @@ download_filename <- function(prefix, ext = "csv") {
   paste0(clean_project, "_", clean_prefix, "_", format(Sys.Date(), "%Y%m%d"), ".", ext)
 }
 
-comparison_figure_size <- c(8, 5.5)
+volcano_figure_size <- c(8, 7)
+comparison_preview_ppi <- 132
 
 comparison_figure_inches <- function(width, height, defaults) {
   inches <- c(value_or(width, defaults[[1L]]), value_or(height, defaults[[2L]]))
@@ -995,7 +996,13 @@ plot_export_controls <- function(id, size = NULL) {
             conditionalPanel(sprintf("input.%sformat !== 'pdf'", prefix),
                 numericInput(paste0(prefix, "dpi"), "PNG resolution (DPI)", value = 300, min = 72, max = 600, step = 1)),
             if (!is.null(size)) numericInput(paste0(prefix, "width"), "Width (in)", value = size[[1]], min = 2, max = 24, step = .25),
-            if (!is.null(size)) numericInput(paste0(prefix, "height"), "Height (in)", value = size[[2]], min = 2, max = 24, step = .25),
+            if (!is.null(size)) {
+              if (id == "heatmap") {
+                numericInput(paste0(prefix, "height"), "Height (in, blank for auto)", value = "", min = 2, max = 24, step = .25)
+              } else {
+                numericInput(paste0(prefix, "height"), "Height (in)", value = size[[2]], min = 2, max = 24, step = .25)
+              }
+            },
             textInput(paste0(prefix, "filename"), "Filename (optional)", placeholder = "Use plot name")
         )
       ))
@@ -1604,6 +1611,18 @@ heatmap_border_color <- function(style, theme = "publication") {
 heatmap_font_family <- function(style) {
   style <- value_or(style, "sans")
   if (style %in% c("sans", "serif")) style else "sans"
+}
+
+heatmap_default_size <- function(n_genes) {
+  # Leave room for the title, sample labels and dendrogram, then grow with
+  # the matrix. Both previews and exports support heights up to 24 inches.
+  c(8.5, min(24, max(7, 7.5 + (n_genes - 20) * 0.07)))
+}
+
+heatmap_gene_font <- function(row_pitch_pt) {
+  # Allow a little breathing room between rows and cap large type on short lists.
+  size <- min(14, 5 + 0.38 * row_pitch_pt, 0.82 * row_pitch_pt)
+  max(6, floor(size * 2) / 2)
 }
 
 volcano_palette_colors <- function(style) {
@@ -2228,8 +2247,8 @@ app_tabs <- list(
             "Font family",
             choices = c("Sans" = "sans", "Serif" = "serif"),
             selected = "sans", selectize = FALSE),
-          selectInput("heatmap_row_font_size", "Gene label size", choices = c("Small" = 7, "Medium" = 9, "Large" = 11, "XL" = 13), selected = 9, selectize = FALSE),
-          selectInput("heatmap_col_font_size", "Sample label size", choices = c("Small" = 8, "Medium" = 10, "Large" = 12, "XL" = 14), selected = 10, selectize = FALSE),
+          selectInput("heatmap_row_font_size", "Gene label size", choices = c("Automatic" = "auto", "Small" = 7, "Medium" = 9, "Large" = 11, "XL" = 13), selected = "auto", selectize = FALSE),
+          selectInput("heatmap_col_font_size", "Sample label size", choices = c("Automatic" = "auto", "Small" = 8, "Medium" = 10, "Large" = 12, "XL" = 14), selected = "auto", selectize = FALSE),
           selectInput("heatmap_col_angle", "Sample label angle", choices = c("0" = "0", "45" = "45", "90" = "90", "315" = "315"), selected = "45", selectize = FALSE),
           checkboxInput("heatmap_show_row_names", "Show gene labels", value = TRUE),
           selectInput("heatmap_show_col_names", "Sample labels",
@@ -2250,11 +2269,11 @@ app_tabs <- list(
           tabPanel("Volcano",
             div(class = "rna-comparison-figure",
               plotOutput("deg_volcano_plot", height = "auto"),
-              conditionalPanel("output.rna_has_deseq_results", plot_export_controls("volcano", comparison_figure_size)))),
+              conditionalPanel("output.rna_has_deseq_results", plot_export_controls("volcano", volcano_figure_size)))),
           tabPanel("Heatmap",
             div(class = "rna-comparison-figure",
               plotOutput("deg_heatmap_plot", height = "auto"),
-              conditionalPanel("output.rna_has_deseq_results", plot_export_controls("heatmap", comparison_figure_size))))
+              conditionalPanel("output.rna_has_deseq_results", plot_export_controls("heatmap", heatmap_default_size(20)))))
         )
       )
     )
@@ -2829,7 +2848,7 @@ ui <- fluidPage(
       .volcano-options[open] summary { margin-bottom: 12px; }
       .rna-figure { min-width: 0; padding: 8px; background: white; border: 1px solid #d2dfdd; border-radius: 12px; }
       .rna-figure-standard { height: clamp(350px, 58vh, 620px); }
-      .rna-comparison-figure { width: 100%; max-width: 768px; margin: 10px auto 0; }
+      .rna-comparison-figure { width: 100%; max-width: 1120px; margin: 10px auto 0; }
       .rna-comparison-figure > .shiny-plot-output img {
         display: block; max-width: 100%; height: auto; margin: auto;
         border: 0; border-radius: 0; box-shadow: none;
@@ -4645,24 +4664,30 @@ server <- function(input, output, session) {
       validate(need(ncol(hp$mat) > 0L, "No expression columns match the samples in this comparison."))
       heatmap_theme <- value_or(input$heatmap_theme, "publication")
       hm_colors <- heatmap_palette_colors(input$heatmap_palette, heatmap_theme)
-      label_size <- as.numeric(value_or(input$heatmap_col_font_size, 10))
-      gene_size <- as.numeric(value_or(input$heatmap_row_font_size, 9))
+      rows <- nrow(hp$mat)
+      samples <- ncol(hp$mat)
+      page <- grDevices::dev.size("in")
+      row_size <- value_or(input$heatmap_row_font_size, "auto")
+      col_size <- value_or(input$heatmap_col_font_size, "auto")
+      auto_rows <- identical(row_size, "auto")
+      # Reserve the label column first. Once pheatmap lays out the title,
+      # trees and annotation tracks, fit the gene type to the actual row pitch.
+      gene_size <- if (auto_rows) heatmap_gene_font(page[2] * 72 / rows) else as.numeric(row_size)
       family <- heatmap_font_family(input$heatmap_font_family)
       angle <- value_or(input$heatmap_col_angle, "45")
       labels <- value_or(input$heatmap_show_col_names, "auto")
       show_samples <- isTRUE(labels) || identical(labels, "show")
-      if (identical(labels, "auto")) {
-        # Allow space for the dendrogram, legends and gene labels before fitting sample labels.
-        usable_width <- 0.8 * grDevices::dev.size("in")[[1]]
-        if (isTRUE(input$heatmap_show_row_names)) {
-          usable_width <- usable_width - max(graphics::strwidth(rownames(hp$mat), units = "in", cex = gene_size / graphics::par("ps"), family = family))
-        }
-        theta <- as.numeric(angle) * pi / 180
-        text_width <- max(graphics::strwidth(colnames(hp$mat), units = "in", cex = label_size / graphics::par("ps"), family = family))
-        # At an angle, parallel labels stay clear when their baselines are a line-height apart.
-        label_space <- if (abs(sin(theta)) < 0.01) text_width else label_size / (72 * abs(sin(theta)))
-        show_samples <- ncol(hp$mat) == 1 || usable_width / ncol(hp$mat) >= label_space * 1.15
+      usable_width <- 0.8 * page[1]
+      if (isTRUE(input$heatmap_show_row_names)) {
+        usable_width <- usable_width - max(graphics::strwidth(rownames(hp$mat), units = "in", cex = gene_size / graphics::par("ps"), family = family))
       }
+      theta <- as.numeric(angle) * pi / 180
+      # At ten points, how far apart do adjacent sample labels have to be?
+      text_width <- max(graphics::strwidth(colnames(hp$mat), units = "in", cex = 10 / graphics::par("ps"), family = family))
+      label_space <- if (abs(sin(theta)) < 0.01) text_width else 10 / (72 * abs(sin(theta)))
+      fit_size <- 10 * usable_width / (samples * max(label_space, 0.01) * 1.15)
+      label_size <- if (identical(col_size, "auto")) max(7, min(12, floor(2 * fit_size) / 2)) else as.numeric(col_size)
+      if (identical(labels, "auto")) show_samples <- samples == 1L || label_size <= fit_size
       annotation_colors <- lapply(hp$ann_col, function(values) {
         if (is.numeric(values)) return(grDevices::hcl.colors(5, "YlGnBu", rev = TRUE))
         levels <- sort(unique(as.character(values[!is.na(values)])))
@@ -4673,7 +4698,8 @@ server <- function(input, output, session) {
       scale_label <- if (isTRUE(input$heatmap_scale_rows)) "Row z-score" else if (identical(input$heatmap_source, "rsem")) "RSEM TPM" else "Normalized counts"
       contrast <- paste(input$plot_treatment, "vs", input$plot_control)
       heading <- paste(strwrap(contrast, width = max(18, floor(grDevices::dev.size("in")[[1]] * 7))), collapse = "\n")
-      subtitle <- sprintf("%s  |  %d %s", scale_label, ncol(hp$mat), if (ncol(hp$mat) == 1L) "sample" else "samples")
+      subtitle <- sprintf("%s  |  %d %s × %d %s", scale_label, rows, if (rows == 1L) "gene" else "genes",
+        samples, if (samples == 1L) "sample" else "samples")
       chart <- pheatmap::pheatmap(
         hp$mat,
         main = paste(heading, subtitle, sep = "\n"),
@@ -4700,7 +4726,25 @@ server <- function(input, output, session) {
       grid::grid.newpage()
       # The label row can extend outside the matrix: a 45-degree label ends
       # at its column centre, even if that puts its first letter off the page.
-      matrix_col <- chart$gtable$layout$l[match("matrix", chart$gtable$layout$name)]
+      matrix_cell <- chart$gtable$layout[match("matrix", chart$gtable$layout$name), ]
+      matrix_col <- matrix_cell$l
+      if (auto_rows && isTRUE(input$heatmap_show_row_names)) {
+        row_pitch <- grid::convertHeight(chart$gtable$heights[matrix_cell$t], "bigpts", valueOnly = TRUE) / rows
+        gene_size <- heatmap_gene_font(row_pitch)
+        row_index <- match("row_names", chart$gtable$layout$name)
+        row_names <- chart$gtable$grobs[[row_index]]
+        row_names$gp$fontsize <- gene_size
+        # With many genes or a small custom export, keep every matrix row but
+        # label only as many as will fit. Positions follow the clustered order.
+        every <- min(rows, ceiling(gene_size * 1.15 / max(0.01, row_pitch)))
+        if (every > 1L) {
+          keep <- seq.int(1L, rows, by = every)
+          row_names$label <- row_names$label[keep]
+          row_names$y <- row_names$y[keep]
+          subtitle <- sprintf("%s  |  %d labeled", subtitle, length(keep))
+        }
+        chart$gtable$grobs[[row_index]] <- row_names
+      }
       width <- grid::convertWidth(chart$gtable$widths, "in", valueOnly = TRUE)
       pad <- c(left = 5, right = 5) / 72
       if (show_samples) {
@@ -4739,23 +4783,23 @@ server <- function(input, output, session) {
     }
     # Use the same physical dimensions for the preview and export. CSS scales
     # the complete preview on narrow screens without recomputing the layout.
-    register_comparison_figure <- function(id, draw) {
+    register_comparison_figure <- function(id, draw, default_size) {
       force(id)
       force(draw)
       prefix <- paste0("export_", id, "_")
-      pixels <- reactive(round(96 * comparison_figure_inches(input[[paste0(prefix, "width")]],
-        input[[paste0(prefix, "height")]], comparison_figure_size)))
-      output[[paste0("deg_", id, "_plot")]] <- renderPlot(draw(), res = 96, execOnResize = TRUE,
+      pixels <- reactive(round(comparison_preview_ppi * comparison_figure_inches(input[[paste0(prefix, "width")]],
+        input[[paste0(prefix, "height")]], default_size())))
+      output[[paste0("deg_", id, "_plot")]] <- renderPlot(draw(), res = comparison_preview_ppi, execOnResize = TRUE,
         width = function() pixels()[1L], height = function() pixels()[2L],
         alt = reactive(sprintf("%s for %s vs %s", if (id == "volcano") "Volcano plot" else "Expression heatmap",
                                input$plot_treatment, input$plot_control)))
       register_plot_export(id, draw, function() {
         paste(id, input$plot_compare_col, input$plot_treatment, "vs", input$plot_control,
               plot_effective_label_mode(), sep = "_")
-      }, function() comparison_figure_size)
+      }, default_size)
     }
-    register_comparison_figure("volcano", draw_current_volcano)
-    register_comparison_figure("heatmap", draw_current_heatmap)
+    register_comparison_figure("volcano", draw_current_volcano, function() volcano_figure_size)
+    register_comparison_figure("heatmap", draw_current_heatmap, function() heatmap_default_size(nrow(heatmap_plot_state()$mat)))
   }
 
   {

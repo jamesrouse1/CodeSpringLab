@@ -19,8 +19,10 @@ write.table(
   row.names = FALSE,
   quote = FALSE
 )
-write.table(data.frame(DESCRIPTION = "NA", S1 = c(4, 30, 20, 50), S2 = c(48, 5, 21, 10),
-                       row.names = LETTERS[1:4]),
+extra_genes <- sprintf("Gene%03d", seq_len(96))
+write.table(data.frame(DESCRIPTION = "NA", S1 = c(4, 30, 20, 50, seq_along(extra_genes)),
+                       S2 = c(48, 5, 21, 10, rev(seq_along(extra_genes))),
+                       row.names = c(LETTERS[1:4], extra_genes)),
             file.path(data_dir, "deseq2", "normalized_counts_Treated_vs_Control(ref).txt"),
             sep = "\t", col.names = NA, quote = FALSE)
 vst_fixture <- matrix(c(1, 4, 4, 6, 6, 1, 4.1, 2), ncol = 2L,
@@ -129,14 +131,14 @@ stopifnot(
 
 # Exercise the real reactive and export with opposing color and label cutoffs.
 shiny::testServer(app_env$server, {
-  check_comparison_figure <- function(id) {
+  check_comparison_figure <- function(id, inches) {
     prefix <- paste0("export_", id, "_")
     setting <- function(field, value) do.call(session$setInputs, setNames(list(value), paste0(prefix, field)))
     download <- function() output[[paste0(prefix, "download")]]
     setting("format", "png")
-    setting("dpi", 96)
+    setting("dpi", app_env$comparison_preview_ppi)
     preview <- output[[paste0("deg_", id, "_plot")]]
-    stopifnot(preview$width == 768, preview$height == 528)
+    stopifnot(all(c(preview$width, preview$height) == round(inches * app_env$comparison_preview_ppi)))
     png <- download()
     displayed <- jsonlite::base64_dec(sub("^data:image/png;base64,", "", preview$src))
     if (requireNamespace("png", quietly = TRUE)) {
@@ -145,14 +147,15 @@ shiny::testServer(app_env$server, {
     }
     setting("dpi", 300)
     header <- readBin(download(), "raw", 24)
-    stopifnot(identical(readBin(header[17:24], "integer", 2, size = 4, endian = "big"), c(2400L, 1650L)))
+    stopifnot(all(readBin(header[17:24], "integer", 2, size = 4, endian = "big") == round(inches * 300)))
     setting("format", "pdf")
     pdf <- download()
     stopifnot(identical(rawToChar(readBin(pdf, "raw", 4)), "%PDF"))
     if (nzchar(Sys.which("pdfinfo"))) {
       info <- system2("pdfinfo", shQuote(pdf), stdout = TRUE, env = "LC_ALL=C")
-      stopifnot(any(grepl("^Pages:[[:space:]]+1$", info)),
-                any(grepl("^Page size:[[:space:]]+576 x 396 pts", info)))
+      page <- grep("^Page size:", info, value = TRUE)
+      points <- as.numeric(strsplit(trimws(sub("^Page size:", "", page)), "[[:space:]]+")[[1]][c(1, 3)])
+      stopifnot(any(grepl("^Pages:[[:space:]]+1$", info)), all(abs(points - 72 * inches) < 1))
     }
     setting("format", "png")
   }
@@ -193,7 +196,7 @@ shiny::testServer(app_env$server, {
   state <- volcano_plot_state()
   stopifnot(identical(state$plot_df$gene_label[state$label_rows], "D"), nzchar(output$deg_volcano_plot$src))
   stopifnot(is.null(state$y_limits))
-  check_comparison_figure("volcano")
+  check_comparison_figure("volcano", c(8, 7))
   session$setInputs(volcano_auto_y = FALSE, volcano_y_min = 0.5, volcano_y_max = 2.5,
                     export_volcano_filename = "fixture_export", export_volcano_format = "png",
                     export_volcano_width = 7.6, export_volcano_height = 6.4, export_volcano_dpi = 100)
@@ -254,10 +257,42 @@ shiny::testServer(app_env$server, {
   stopifnot(file.exists(file.path(data_dir, "figures", "fixture_PCA.pdf")))
   session$setInputs(plot_subtab = "Heatmap", heatmap_gene_mode = "manual", heatmap_genes = c("A", "B"),
                     export_heatmap_filename = "fixture_heatmap")
-  check_comparison_figure("heatmap")
+  check_comparison_figure("heatmap", app_env$heatmap_default_size(2))
+  session$setInputs(export_heatmap_height = 8.75)
+  stopifnot(output$deg_heatmap_plot$height == round(8.75 * app_env$comparison_preview_ppi))
+  session$setInputs(export_heatmap_height = NA_real_)
+  stopifnot(output$deg_heatmap_plot$height == round(app_env$heatmap_default_size(2)[2] * app_env$comparison_preview_ppi))
   stopifnot(nzchar(output$deg_heatmap_plot$src), basename(output$export_heatmap_download) == "fixture_heatmap.png")
   session$setInputs(export_heatmap_save = 1L)
   stopifnot(file.exists(file.path(data_dir, "figures", "fixture_heatmap.png")))
+  # Measure the labels actually drawn on the device, including the clustered
+  # row order and the final height available after annotations and sample IDs.
+  drawn_rows <- function(height) {
+    grDevices::pdf(NULL, width = 8.5, height = height)
+    on.exit(grDevices::dev.off())
+    draw_current_heatmap()
+    chart <- grid::grid.get("layout")
+    row_labels <- chart$grobs[[match("row_names", chart$layout$name)]]
+    matrix <- chart$grobs[[match("matrix", chart$layout$name)]]
+    heading <- chart$grobs[[match("main", chart$layout$name)]]
+    list(font = row_labels$gp$fontsize, labels = row_labels$label,
+         fill = matrix$children[[1]]$gp$fill, subtitle = heading$children[[2]]$label)
+  }
+  session$setInputs(heatmap_show_row_names = TRUE, heatmap_cluster_rows = TRUE,
+                    heatmap_show_col_names = "show", heatmap_annotation_cols = "treatment",
+                    heatmap_row_font_size = "auto", heatmap_col_font_size = "auto")
+  small <- drawn_rows(app_env$heatmap_default_size(2)[2])
+  session$setInputs(heatmap_genes = c(LETTERS[1:4], extra_genes, "AbsentGene"))
+  dense <- drawn_rows(app_env$heatmap_default_size(100)[2])
+  stopifnot(dense$font < small$font, length(dense$labels) == 100L,
+            grepl("100 genes", dense$subtitle), !"AbsentGene" %in% dense$labels, length(dense$fill) == 200L)
+  compact <- drawn_rows(4)
+  stopifnot(compact$font <= dense$font, length(compact$labels) < 100L, length(compact$labels) > 1L,
+            identical(compact$fill, dense$fill), all(compact$labels %in% dense$labels),
+            grepl(sprintf("%d labeled", length(compact$labels)), compact$subtitle))
+  session$setInputs(heatmap_row_font_size = "11")
+  manual <- drawn_rows(4)
+  stopifnot(manual$font == 11, identical(manual$labels, dense$labels), identical(manual$fill, dense$fill))
   session$setInputs(main_tabs = "GSEA", gsea_compare_col = "treatment", gsea_treatment = "Treated",
                     gsea_control = "Control", gsea_collection = "Hallmark", export_gsea_filename = "fixture_GSEA")
   stopifnot(nrow(chart_pathways()) == 2L, basename(output$export_gsea_download) == "fixture_GSEA.png")
