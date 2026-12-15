@@ -36,6 +36,8 @@ data_dir <- normalizePath(
 plot_export_dir <- config_value("plot_export_dir", "")
 fastqc_dir <- file.path(data_dir, "fastqc")
 fastqc_cutadapt_dir <- file.path(data_dir, "fastqc_cutadapt")
+cutadapt_dir <- file.path(data_dir, "cutadapt")
+qc_project_key <- digest::digest(data_dir, algo = "xxhash64")
 design_matrix_path <- normalizePath(
   path.expand(config_value("design_matrix_path", file.path(data_dir, "design_matrix", "design_matrix.txt"))),
   winslash = "/",
@@ -154,12 +156,13 @@ status_box <- function(message, tone = c("info", "warning", "error")) {
   tags$div(style = styles[[tone]], message)
 }
 
+qc_sample_names <- function(stems) {
+  sort(unique(sub("[._-]R[12]([._-]?[0-9]*)?$", "", stems, ignore.case = TRUE)))
+}
+
 available_qc_samples <- function(base_dir) {
-  if (!dir.exists(base_dir)) return(character(0))
-  files <- list.files(base_dir, pattern = "_(fastqc|screen)\\.html$", full.names = FALSE)
-  ids <- sub("_(fastqc|screen)\\.html$", "", files)
-  ids <- sub("([._-]R)[12]([._-]?[0-9]*)$", "", ids, ignore.case = TRUE)
-  sort(unique(ids[ids != files]))
+  files <- list.files(base_dir, pattern = "_(fastqc|screen)\\.html$")
+  qc_sample_names(sub("_(fastqc|screen)\\.html$", "", files))
 }
 
 read_star_qc <- function(star_dir, summary_path) {
@@ -277,26 +280,25 @@ if (!("filename" %in% colnames(design_df))) {
 comparison_columns <- setdiff(colnames(design_df), c("sample", "filename"))
 sample_sort_choices <- c("Alphabetical" = "__alpha__", setNames(comparison_columns, comparison_columns))
 
-fastq_stem <- function(x) {
-  if (is.null(x) || length(x) == 0 || is.na(x)) x <- ""
-  x <- trimws(as.character(x))
-  if (grepl(",", x, fixed = TRUE)) x <- strsplit(x, ",", fixed = TRUE)[[1]][1]
-  x <- basename(x)
-  x <- sub("_R[12]_001\\.f(ast)?q\\.gz$", "", x, ignore.case = TRUE)
-  x <- sub("_R[12]\\.f(ast)?q\\.gz$", "", x, ignore.case = TRUE)
-  x <- sub("\\.f(ast)?q\\.gz$", "", x, ignore.case = TRUE)
-  x
+fastq_suffix <- "\\.f(ast)?q(\\.gz)?$"
+qc_read_names <- function(sample, trimmed) {
+  entry <- value_or(design_df$filename[match(sample, design_df$sample)], "")
+  lanes <- lapply(strsplit(entry, ";", fixed = TRUE)[[1L]], function(lane) {
+    basename(trimws(strsplit(lane, ",", fixed = TRUE)[[1L]]))
+  })
+  paired <- config_value("paired_end", any(lengths(lanes) > 1L))
+  if (trimmed && length(lanes) > 1L) {
+    return(list(R1 = paste0(sample, "_R1.fastq.gz"), R2 = if (isTRUE(paired)) paste0(sample, "_R2.fastq.gz")))
+  }
+  reads <- function(i) {
+    files <- vapply(lanes[lengths(lanes) >= i], `[[`, character(1), i)
+    files[grepl(fastq_suffix, files, ignore.case = TRUE)]
+  }
+  list(R1 = reads(1L), R2 = if (isTRUE(paired)) reads(2L))
 }
-
-sample_fastq_stems <- setNames(
-  vapply(design_df$filename, fastq_stem, character(1)),
-  design_df$sample
-)
 
 featurecounts_dir <- file.path(data_dir, "featurecounts")
 
-fastqc_raw_available <- dir.exists(fastqc_dir) && length(list.files(fastqc_dir, pattern = "_(fastqc|screen)\\.html$", recursive = FALSE)) > 0
-fastqc_trim_available <- dir.exists(fastqc_cutadapt_dir) && length(list.files(fastqc_cutadapt_dir, pattern = "_(fastqc|screen)\\.html$", recursive = FALSE)) > 0
 kallisto_abundance_files <- if (dir.exists(kallisto_dir)) list.files(kallisto_dir, pattern = "abundance.tsv", recursive = TRUE, full.names = TRUE) else character(0)
 kallisto_sample_names <- sort(unique(basename(dirname(kallisto_abundance_files))))
 rsem_saved_matrices <- if (dir.exists(counts_dir)) list.files(counts_dir, pattern = "^rsem_.*_matrix.*\\.txt$", full.names = TRUE) else character(0)
@@ -405,7 +407,6 @@ samples <- if (length(design_samples)) design_samples else {
   sort(fallback[!is.na(fallback) & nzchar(fallback) & !grepl("\\.(txt|tsv|csv|html|png|pdf)$", fallback, ignore.case = TRUE)])
 }
 rna_result_files <- rna_result_file_catalog(sample_ids = samples)
-default_show_trimmed <- if (fastqc_trim_available && !fastqc_raw_available) TRUE else if (fastqc_raw_available && !fastqc_trim_available) FALSE else fastqc_trim_available
 result_resource_prefix <- function(folder) {
   prefix <- paste0("rna-", digest::digest(folder, algo = "xxhash64"))
   if (dir.exists(folder) && !prefix %in% names(resourcePaths())) addResourcePath(prefix, folder)
@@ -430,6 +431,7 @@ rna_result_stamps <- function() {
   }
   gsea <- list.files(gseapy_dir, pattern = "\\.(csv|png|jpg|jpeg|svg|pdf)$", recursive = TRUE, full.names = TRUE)
   reports <- grepl("^report\\.gseapy\\..*\\.csv$", basename(gsea))
+  trimmed <- metadata(list.files(cutadapt_dir, fastq_suffix, full.names = TRUE, ignore.case = TRUE))
   list(
     star = metadata(c(star_summary_path, list.files(file.path(data_dir, "star"), "Log\\.final\\.out$", recursive = TRUE, full.names = TRUE))),
     counts = metadata(c(count_matrix_path, featurecounts_summary_path,
@@ -444,6 +446,7 @@ rna_result_stamps <- function() {
       list.files(kallisto_dir, "^abundance\\.tsv$", recursive = TRUE, full.names = TRUE),
       list.files(kallisto_dir, "^kallisto_transcript_matrix.*\\.(tsv|txt)$", full.names = TRUE),
       list.files(counts_dir, "^kallisto_.*\\.txt$", full.names = TRUE))),
+    cutadapt = trimmed$path[trimmed$size > 0],
     fastqc = metadata(list.files(c(fastqc_dir, fastqc_cutadapt_dir), "_(fastqc|screen)\\.html$", full.names = TRUE))
   )
 }
@@ -455,41 +458,47 @@ normalize_sample_token <- function(x) {
   gsub("[^a-z0-9]+", "", x)
 }
 
-find_qc_html <- function(base_dir, sample_name, read_name, suffix) {
-  if (!dir.exists(base_dir)) return(file.path(base_dir, paste0(sample_name, "_", read_name, "_001_", suffix, ".html")))
-  sample_key <- as.character(value_or(sample_name, ""))
-  sample_stem <- unname(sample_fastq_stems[sample_key])
-  if (is.null(sample_stem) || length(sample_stem) == 0 || is.na(sample_stem)) sample_stem <- sample_name
-  candidates <- unique(c(sample_name, sample_stem, gsub("_", "", sample_name), gsub("_", "", sample_stem)))
-  candidates <- candidates[!is.na(candidates) & nzchar(candidates)]
-  expected <- file.path(base_dir, paste0(candidates, "_", read_name, "_001_", suffix, ".html"))
-  hit <- expected[file.exists(expected)]
-  if (length(hit)) return(hit[1])
-
-  files <- list.files(base_dir, pattern = paste0("([._-]", read_name, "([._-]?[0-9]*)?)_", suffix, "\\.html$"), full.names = TRUE, ignore.case = TRUE)
-  if (!length(files)) return(first_or_null(expected))
-  file_stems <- sub(paste0("_", suffix, "\\.html$"), "", basename(files), ignore.case = TRUE)
-  file_stems <- sub(paste0("([._-]", read_name, "([._-]?[0-9]*)?)$"), "", file_stems, ignore.case = TRUE)
-  file_keys <- normalize_sample_token(file_stems)
-  cand_keys <- normalize_sample_token(candidates)
-  idx <- match(cand_keys, file_keys, nomatch = 0)
-  idx <- idx[idx > 0]
-  if (length(idx)) return(files[idx[1]])
-  first_or_null(expected)
+qc_read_stems <- function(sample, read, filenames) {
+  unique(c(sub(fastq_suffix, "", filenames[[read]], ignore.case = TRUE),
+           paste(sample, read, "001", sep = "_"), paste(sample, read, sep = "_"),
+           if (read == "R1") sample))
 }
 
-qc_file_map <- function(sample_name, read_name = c("R1", "R2"), trimmed = FALSE) {
-  read_name <- match.arg(read_name)
+cutadapt_reads_available <- function(sample, files) {
+  reads <- qc_read_names(sample, trimmed = TRUE)
+  if (length(reads$R1)) {
+    if (isTRUE(config_value("paired_end", FALSE)) && !length(reads$R2)) return(FALSE)
+    return(all(unlist(reads, use.names = FALSE) %in% basename(files)))
+  }
+  # An imported design may contain only a sample ID.
+  stems <- sub(fastq_suffix, "", basename(files), ignore.case = TRUE)
+  has_mate <- function(read) any(qc_read_stems(sample, read, reads) %in% stems)
+  has_mate("R1") && (!isTRUE(config_value("paired_end", FALSE)) || has_mate("R2"))
+}
+
+qc_file_map <- function(sample, read, trimmed, files) {
   base_dir <- if (trimmed) fastqc_cutadapt_dir else fastqc_dir
-  list(
-    fastqc = find_qc_html(base_dir, sample_name, read_name, "fastqc"),
-    screen = find_qc_html(base_dir, sample_name, read_name, "screen")
-  )
+  files <- files[dirname(files) == base_dir]
+  stems <- qc_read_stems(sample, read, qc_read_names(sample, trimmed))
+  find_report <- function(suffix) {
+    ending <- paste0("_", suffix, ".html")
+    paths <- files[endsWith(basename(files), ending)]
+    filenames <- basename(paths)
+    exact <- match(paste0(stems, ending), filenames, nomatch = 0L)
+    if (any(exact > 0L)) return(paths[exact[exact > 0L][1L]])
+    # Older reports also used punctuation variants of the sample and mate names.
+    regex <- paste0("[._-]", read, "([._-]?[0-9]*)?", "_", suffix, "\\.html$")
+    candidates <- paths[grepl(regex, filenames, ignore.case = TRUE)]
+    keys <- normalize_sample_token(sub(regex, "", basename(candidates), ignore.case = TRUE))
+    hit <- candidates[keys == normalize_sample_token(sample)]
+    if (length(hit) == 1L) hit else NULL
+  }
+  list(fastqc = find_report("fastqc"), screen = find_report("screen"))
 }
 
 iframe_or_message <- function(path, height = "calc(100vh - 210px)", missing_message = NULL) {
-  if (!file.exists(path)) {
-    return(tags$p(value_or(missing_message, sprintf("Missing file: %s", basename(path)))))
+  if (!length(path) || !file.exists(path)) {
+    return(tags$p(value_or(missing_message, "Report file is unavailable.")))
   }
   rel <- basename(path)
   height_css <- if (is.numeric(height)) paste0(height, "px") else height
@@ -1785,7 +1794,11 @@ qc_subtabs <- list(
       sidebarPanel(
         width = 2,
         selectInput("sample", "Sample", choices = samples, selected = first_or_null(samples), selectize = FALSE),
-        checkboxInput("show_trimmed", "Show cutadapt-trimmed QC", value = default_show_trimmed),
+        div(`data-qc-project` = qc_project_key, onchange = paste(
+          "if (event.target.id === 'show_trimmed' && event.isTrusted) {",
+          "Shiny.setInputValue('qc_mode_choice', {project: this.dataset.qcProject,",
+          "sample: document.getElementById('sample').value, trimmed: event.target.checked}, {priority: 'event'}); }"
+        ), checkboxInput("show_trimmed", "Show Cutadapt-trimmed QC", value = FALSE)),
         tags$hr(),
         helpText("This tab renders FastQC and FastQ Screen HTML reports for both reads.")
       ),
@@ -3361,39 +3374,69 @@ server <- function(input, output, session) {
     list(ok = TRUE, message = sprintf("Saved %s gene-name matrix (%s IDs mapped) to %s.", label, mapped, out_file), path = out_file)
   }
 
-  qc_mode_label <- reactive({
-    if (isTRUE(input$show_trimmed)) "trimmed" else "untrimmed"
+  qc_samples <- reactive({
+    if (length(design_samples)) return(design_samples)
+    reports <- result_stamp("fastqc")
+    trimmed <- result_stamp("cutadapt")
+    req(!is.null(reports), !is.null(trimmed))
+    report_stems <- sub("_(fastqc|screen)\\.html$", "", basename(reports$path[reports$size > 0]))
+    read_stems <- sub(fastq_suffix, "", basename(trimmed), ignore.case = TRUE)
+    union(samples, qc_sample_names(c(report_stems, read_stems)))
   })
   observe({
-    qc_files <- result_stamp("fastqc")$path
-    if (!length(qc_files) || length(design_samples)) return()
-    ids <- union(samples, union(available_qc_samples(fastqc_dir), available_qc_samples(fastqc_cutadapt_dir)))
+    if (length(design_samples)) return()
+    ids <- qc_samples()
     updateSelectInput(session, "sample", choices = ids, selected = keep_choice("sample", ids))
   })
-
-  qc_mode_available <- reactive({
-    files <- result_stamp("fastqc")$path
-    any(dirname(files) == if (isTRUE(input$show_trimmed)) fastqc_cutadapt_dir else fastqc_dir)
+  qc_reports <- reactive({
+    req(input$sample, input$sample %in% qc_samples())
+    snapshot <- result_stamp("fastqc")
+    req(!is.null(snapshot))
+    paths <- snapshot$path[snapshot$size > 0]
+    for_mode <- function(trimmed) list(
+      r1 = qc_file_map(input$sample, "R1", trimmed, paths),
+      r2 = qc_file_map(input$sample, "R2", trimmed, paths))
+    list(raw = for_mode(FALSE), trimmed = for_mode(TRUE))
   })
-
-  current_files <- reactive({
-    result_stamp("fastqc")
-    if (is.null(input$sample) || !nzchar(input$sample)) return(NULL)
-    list(
-      r1 = qc_file_map(input$sample, "R1", trimmed = isTRUE(input$show_trimmed)),
-      r2 = qc_file_map(input$sample, "R2", trimmed = isTRUE(input$show_trimmed))
-    )
+  trimmed_reads_ready <- reactive({
+    req(input$sample, input$sample %in% qc_samples())
+    snapshot <- result_stamp("cutadapt")
+    req(!is.null(snapshot))
+    cutadapt_reads_available(input$sample, snapshot)
   })
-
+  # The browser sends qc_mode_choice only for a person's checkbox change.
+  # The automatic check and Shiny's initial input binding leave this map alone.
+  qc_choices <- reactiveValues()
+  observeEvent(input$qc_mode_choice, {
+    choice <- input$qc_mode_choice
+    if (!identical(choice$project, qc_project_key) || !identical(choice$sample, input$sample) ||
+        !choice$sample %in% qc_samples() || !is.logical(choice$trimmed) || length(choice$trimmed) != 1L) return()
+    qc_choices[[choice$sample]] <- isTRUE(choice$trimmed)
+  }, ignoreInit = TRUE)
+  qc_trimmed <- reactive({
+    req(input$sample, input$sample %in% qc_samples())
+    manual <- qc_choices[[input$sample]]
+    if (!is.null(manual)) return(manual)
+    trimmed_reads_ready() || length(unlist(qc_reports()$trimmed)) > 0L
+  })
+  observe({
+    updateCheckboxInput(session, "show_trimmed", value = qc_trimmed())
+  })
+  qc_mode_label <- reactive(if (qc_trimmed()) "trimmed" else "untrimmed")
+  current_files <- reactive(if (qc_trimmed()) qc_reports()$trimmed else qc_reports()$raw)
+  qc_mode_available <- reactive(length(unlist(current_files())) > 0L)
   output$qc_status_ui <- renderUI({
+    if (is.null(input$sample) || !nzchar(input$sample)) {
+      return(status_box("No sample names are available yet for QC display.", "warning"))
+    }
+    if (qc_trimmed() && !qc_mode_available() && trimmed_reads_ready()) {
+      return(status_box(sprintf("Cutadapt-trimmed reads are available for %s. Run FastQC on the trimmed reads to see the reports.", input$sample)))
+    }
     if (!NROW(result_stamp("fastqc"))) {
       return(status_box("FastQC has not been run yet.", "warning"))
     }
     if (!qc_mode_available()) {
       return(status_box(sprintf("QC has not been run on %s reads.", qc_mode_label()), "warning"))
-    }
-    if (is.null(input$sample) || !nzchar(input$sample)) {
-      return(status_box("No sample names are available yet for QC display.", "warning"))
     }
     NULL
   })
