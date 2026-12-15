@@ -162,83 +162,102 @@ available_qc_samples <- function(base_dir) {
   sort(unique(ids[ids != files]))
 }
 
-build_star_summary_from_outputs <- function(star_dir, out_path) {
-  files <- if (dir.exists(star_dir)) list.files(star_dir, pattern = "Log\\.final\\.out$", recursive = TRUE, full.names = TRUE) else character(0)
-  if (!length(files)) return(NULL)
-  read_one <- function(path) {
-    sample <- basename(dirname(path))
-    if (!nzchar(sample) || identical(sample, ".")) sample <- sub("Log\\.final\\.out$", "", basename(path))
-    x <- tryCatch(read.delim(path, header = FALSE, sep = "\t", quote = "", comment.char = "", stringsAsFactors = FALSE, check.names = FALSE), error = function(e) NULL)
-    if (is.null(x) || ncol(x) < 2 || !nrow(x)) return(NULL)
-    metric <- trimws(gsub("\\|$", "", trimws(as.character(x[[1]]))))
-    value <- trimws(as.character(x[[2]]))
-    data.frame(metric = metric, value = value, sample = sample, stringsAsFactors = FALSE)
+read_star_qc <- function(star_dir, summary_path) {
+  metrics <- c("Number of input reads", "Uniquely mapped reads %",
+    "% of reads mapped to multiple loci", "% of reads mapped to too many loci",
+    "% of reads unmapped: too short", "Mismatch rate per base, %", "Average input read length")
+  out <- data.frame(metric = metrics, stringsAsFactors = FALSE)
+  clean_metric <- function(x) trimws(sub("\\|$", "", trimws(as.character(x))))
+  summary <- safe_read_delim(summary_path, check.names = FALSE, stringsAsFactors = FALSE, sep = "\t", header = TRUE)
+  if (NCOL(summary) > 1L) {
+    rows <- match(metrics, clean_metric(summary[[1L]]))
+    for (sample in names(summary)[-1L]) out[[sample]] <- as.character(summary[[sample]][rows])
   }
-  parts <- Filter(Negate(is.null), lapply(files, read_one))
-  if (!length(parts)) return(NULL)
-  out <- Reduce(function(a, b) merge(a, b, by = "metric", all = TRUE), lapply(parts, function(x) {
-    y <- x[, c("metric", "value")]
-    names(y)[2] <- unique(x$sample)[1]
-    y
-  }))
-  dir.create(dirname(out_path), recursive = TRUE, showWarnings = FALSE)
-  write.table(out, out_path, sep = "\t", quote = FALSE, row.names = FALSE)
+  # The pipeline can write its aggregate before all samples finish. Overlay
+  # available final logs in memory and retain samples found only in the aggregate.
+  files <- if (dir.exists(star_dir)) list.files(star_dir, pattern = "Log\\.final\\.out$", recursive = TRUE, full.names = TRUE) else character()
+  for (path in files) {
+    sample <- if (dirname(path) == star_dir) sub("Log\\.final\\.out$", "", basename(path)) else basename(dirname(path))
+    if (!nzchar(sample)) next
+    lines <- tryCatch(readLines(path, warn = FALSE), error = function(e) character())
+    fields <- strsplit(trimws(lines), "[[:space:]]*\\|[[:space:]]*|\t+")
+    fields <- fields[lengths(fields) == 2L]
+    rows <- match(metrics, trimws(vapply(fields, `[[`, character(1), 1L)))
+    values <- trimws(vapply(fields, `[[`, character(1), 2L))[rows]
+    available <- !is.na(values) & nzchar(values)
+    if (!any(available)) next
+    if (!sample %in% names(out)) out[[sample]] <- NA_character_
+    out[[sample]][available] <- values[available]
+  }
+  values <- as.matrix(out[, -1L, drop = FALSE])
+  out[rowSums(!is.na(values) & values != "") > 0L, , drop = FALSE]
+}
+
+read_featurecounts_table <- function(feature_dir, aggregate_path, qc = FALSE) {
+  key <- if (qc) "Status" else "Geneid"
+  empty <- setNames(data.frame(character(0)), key)
+  out <- safe_read_delim(aggregate_path, sep = "\t", check.names = FALSE, stringsAsFactors = FALSE)
+  malformed_qc <- qc && all(c("sample", "total_counts") %in% tolower(names(out)))
+  if (!NROW(out) || ncol(out) < 2L || malformed_qc) out <- empty
+  names(out)[1L] <- key
+  out[[key]] <- trimws(as.character(out[[key]]))
+  if (qc) out <- out[out[[key]] != "Status", , drop = FALSE]
+
+  suffix <- if (qc) "_counts\\.txt\\.summary$" else "_counts\\.txt$"
+  files <- list.files(feature_dir, suffix, recursive = TRUE, full.names = TRUE)
+  samples <- ifelse(dirname(files) == feature_dir, sub(suffix, "", basename(files)), basename(dirname(files)))
+  # Use the aggregate for samples it already contains. Read individual files
+  # when a sample is missing or has been rerun since the aggregate was written.
+  newer <- file.mtime(files) > file.mtime(aggregate_path)
+  missing <- !samples %in% names(out)
+  for (i in which(missing | (!is.na(newer) & newer))) {
+    x <- tryCatch(utils::read.table(files[i], sep = "\t", header = TRUE, quote = "\"", comment.char = "#",
+                                    check.names = FALSE, stringsAsFactors = FALSE), error = function(e) NULL)
+    if (!NROW(x) || ncol(x) < 2L) next
+    labels <- trimws(as.character(x[[1L]]))
+    vals <- suppressWarnings(as.numeric(x[[ncol(x)]]))
+    if (any(!nzchar(labels)) || anyDuplicated(labels) || any(!is.finite(vals))) next
+    # Shared annotation normally gives every sample the same genes. Append
+    # new IDs if an imported count matrix contains a different feature set.
+    extra <- setdiff(labels, out[[key]])
+    if (length(extra)) {
+      added <- out[rep(NA_integer_, length(extra)), , drop = FALSE]
+      added[[key]] <- extra
+      out <- rbind(out, added)
+      rownames(out) <- NULL
+    }
+    out[[samples[i]]] <- vals[match(out[[key]], labels)]
+  }
+  for (col in setdiff(names(out), key)) out[[col]][is.na(out[[col]])] <- 0
   out
 }
 
-build_featurecounts_outputs_from_samples <- function(feature_dir, count_path, summary_path) {
-  files <- if (dir.exists(feature_dir)) list.files(feature_dir, pattern = "_counts\\.txt$", recursive = TRUE, full.names = TRUE) else character(0)
-  if (!length(files)) return(list(count_matrix = NULL, summary = NULL))
-  read_counts <- function(path) {
-    x <- tryCatch(read.table(path, sep = "\t", header = TRUE, quote = "\"", comment.char = "#", check.names = FALSE), error = function(e) NULL)
-    if (is.null(x) || !nrow(x)) return(NULL)
-    gene_col <- intersect(c("Geneid", "gene_id", "gene_name", "GeneID"), names(x))[1]
-    if (is.na(gene_col)) gene_col <- names(x)[1]
-    count_col <- tail(names(x), 1)
-    sample <- basename(dirname(path))
-    if (!nzchar(sample) || identical(sample, "featurecounts")) sample <- sub("_counts\\.txt$", "", basename(path))
-    data.frame(Geneid = x[[gene_col]], value = suppressWarnings(as.numeric(x[[count_col]])), sample = sample, stringsAsFactors = FALSE)
-  }
-  count_parts <- Filter(Negate(is.null), lapply(files, read_counts))
-  count_matrix <- NULL
-  if (length(count_parts)) {
-    count_matrix <- Reduce(function(a, b) merge(a, b, by = "Geneid", all = TRUE), lapply(count_parts, function(x) {
-      y <- x[, c("Geneid", "value")]
-      names(y)[2] <- unique(x$sample)[1]
-      y
-    }))
-    count_matrix[is.na(count_matrix)] <- 0
-    dir.create(dirname(count_path), recursive = TRUE, showWarnings = FALSE)
-    write.table(count_matrix, count_path, sep = "\t", quote = FALSE, row.names = FALSE)
-  }
-  read_summary <- function(path) {
-    summary_file <- paste0(path, ".summary")
-    sample <- basename(dirname(path))
-    if (!nzchar(sample) || identical(sample, "featurecounts")) sample <- sub("_counts\\.txt$", "", basename(path))
-    if (!file.exists(summary_file)) {
-      counts <- read_counts(path)
-      if (is.null(counts)) return(NULL)
-      return(data.frame(Status = "Assigned", value = sum(counts$value, na.rm = TRUE), sample = sample, stringsAsFactors = FALSE))
+nonzero_count_rows <- function(x) {
+  if (ncol(x) < 2L) return(x[FALSE, , drop = FALSE])
+  x[rowSums(x[-1L] != 0, na.rm = TRUE) > 0L, , drop = FALSE]
+}
+
+read_featurecounts_qc <- function(feature_dir, aggregate_path, counts) {
+  out <- read_featurecounts_table(feature_dir, aggregate_path, qc = TRUE)
+  # Older native runs sometimes have counts without an assignment summary.
+  # Only use this fallback for samples with a featureCounts input file.
+  files <- list.files(feature_dir, "_counts\\.txt$", recursive = TRUE, full.names = TRUE)
+  samples <- ifelse(dirname(files) == feature_dir, sub("_counts\\.txt$", "", basename(files)), basename(dirname(files)))
+  missing <- setdiff(samples, names(out))
+  if (length(missing)) {
+    missing <- intersect(missing, names(counts))
+    if (length(missing)) {
+      if (!"Assigned" %in% out$Status) {
+        out[nrow(out) + 1L, ] <- NA
+        out$Status[nrow(out)] <- "Assigned"
+      }
+      for (sample in missing) {
+        out[[sample]] <- 0
+        out[[sample]][out$Status == "Assigned"] <- sum(counts[[sample]], na.rm = TRUE)
+      }
     }
-    x <- tryCatch(read.table(summary_file, sep = "\t", header = TRUE, quote = "\"", comment.char = "", check.names = FALSE), error = function(e) NULL)
-    if (is.null(x) || !nrow(x)) return(NULL)
-    names(x)[1] <- "Status"
-    value_col <- setdiff(names(x), "Status")[1]
-    data.frame(Status = x$Status, value = suppressWarnings(as.numeric(x[[value_col]])), sample = sample, stringsAsFactors = FALSE)
   }
-  summary_parts <- Filter(Negate(is.null), lapply(files, read_summary))
-  summary <- NULL
-  if (length(summary_parts)) {
-    summary <- Reduce(function(a, b) merge(a, b, by = "Status", all = TRUE), lapply(summary_parts, function(x) {
-      y <- x[, c("Status", "value")]
-      names(y)[2] <- unique(x$sample)[1]
-      y
-    }))
-    summary[is.na(summary)] <- 0
-    dir.create(dirname(summary_path), recursive = TRUE, showWarnings = FALSE)
-    write.table(summary, summary_path, sep = "\t", quote = FALSE, row.names = FALSE)
-  }
-  list(count_matrix = count_matrix, summary = summary)
+  nonzero_count_rows(out)
 }
 
 design_df <- safe_read_delim(design_matrix_path, check.names = FALSE, stringsAsFactors = FALSE)
@@ -274,128 +293,15 @@ sample_fastq_stems <- setNames(
   design_df$sample
 )
 
-star_raw <- safe_read_delim(
-  star_summary_path,
-  check.names = FALSE,
-  stringsAsFactors = FALSE,
-  sep = "\t",
-  header = TRUE
-)
-if (is.null(star_raw) || !ncol(star_raw)) {
-  star_raw <- build_star_summary_from_outputs(file.path(data_dir, "star"), star_summary_path)
-}
-if (!is.null(star_raw) && ncol(star_raw) > 0) {
-  colnames(star_raw)[1] <- "metric"
-}
-star_metrics_keep <- c(
-  "Number of input reads",
-  "Uniquely mapped reads %",
-  "% of reads mapped to multiple loci",
-  "% of reads mapped to too many loci",
-  "% of reads unmapped: too short",
-  "Mismatch rate per base, %",
-  "Average input read length"
-)
-if (!is.null(star_raw) && "metric" %in% colnames(star_raw)) {
-  star_raw$metric <- trimws(gsub("\\|$", "", trimws(star_raw$metric)))
-  star_summary_df <- star_raw[star_raw$metric %in% star_metrics_keep, , drop = FALSE]
-} else {
-  star_summary_df <- data.frame(metric = character(0), stringsAsFactors = FALSE)
-}
-
-count_matrix_df <- safe_read_delim(count_matrix_path, check.names = FALSE, stringsAsFactors = FALSE)
-featurecounts_rebuilt <- NULL
-if (is.null(count_matrix_df) || !ncol(count_matrix_df)) {
-  featurecounts_rebuilt <- build_featurecounts_outputs_from_samples(file.path(data_dir, "featurecounts"), count_matrix_path, featurecounts_summary_path)
-  count_matrix_df <- featurecounts_rebuilt$count_matrix
-}
-if (is.null(count_matrix_df)) {
-  count_matrix_df <- data.frame(Geneid = character(0), stringsAsFactors = FALSE)
-}
-if ("Geneid" %in% colnames(count_matrix_df) && ncol(count_matrix_df) > 1) {
-  count_matrix_nonzero_df <- count_matrix_df[rowSums(count_matrix_df[, setdiff(colnames(count_matrix_df), "Geneid"), drop = FALSE] != 0) > 0, , drop = FALSE]
-  count_matrix_nonzero_df <- count_matrix_nonzero_df[order(count_matrix_nonzero_df$Geneid), , drop = FALSE]
-} else {
-  count_matrix_nonzero_df <- count_matrix_df
-}
-featurecounts_raw <- safe_read_delim(
-  featurecounts_summary_path,
-  check.names = FALSE,
-  stringsAsFactors = FALSE,
-  sep = "\t",
-  header = TRUE
-)
-featurecounts_malformed <- !is.null(featurecounts_raw) &&
-  all(c("sample", "total_counts") %in% tolower(colnames(featurecounts_raw)))
-if (is.null(featurecounts_raw) || !ncol(featurecounts_raw) || featurecounts_malformed) {
-  if (is.null(featurecounts_rebuilt)) {
-    featurecounts_rebuilt <- build_featurecounts_outputs_from_samples(file.path(data_dir, "featurecounts"), count_matrix_path, featurecounts_summary_path)
-  }
-  featurecounts_raw <- featurecounts_rebuilt$summary
-}
-if (!is.null(featurecounts_raw) && ncol(featurecounts_raw) > 0) {
-  colnames(featurecounts_raw)[1] <- "Status"
-  featurecounts_raw$Status <- trimws(featurecounts_raw$Status)
-  featurecounts_summary_df <- featurecounts_raw[
-    featurecounts_raw$Status != "Status" &
-      rowSums(featurecounts_raw[, setdiff(colnames(featurecounts_raw), "Status"), drop = FALSE] != 0) > 0,
-    ,
-    drop = FALSE
-  ]
-} else {
-  featurecounts_summary_df <- data.frame(Status = character(0), stringsAsFactors = FALSE)
-}
+featurecounts_dir <- file.path(data_dir, "featurecounts")
 
 fastqc_raw_available <- dir.exists(fastqc_dir) && length(list.files(fastqc_dir, pattern = "_(fastqc|screen)\\.html$", recursive = FALSE)) > 0
 fastqc_trim_available <- dir.exists(fastqc_cutadapt_dir) && length(list.files(fastqc_cutadapt_dir, pattern = "_(fastqc|screen)\\.html$", recursive = FALSE)) > 0
-star_available <- nrow(star_summary_df) > 0
-count_matrix_available <- nrow(count_matrix_df) > 0
-featurecounts_available <- nrow(featurecounts_summary_df) > 0
 kallisto_abundance_files <- if (dir.exists(kallisto_dir)) list.files(kallisto_dir, pattern = "abundance.tsv", recursive = TRUE, full.names = TRUE) else character(0)
 kallisto_sample_names <- sort(unique(basename(dirname(kallisto_abundance_files))))
-kallisto_saved_matrices <- if (dir.exists(counts_dir)) list.files(counts_dir, pattern = "^kallisto_.*_matrix.*\\.txt$", full.names = TRUE) else character(0)
 rsem_saved_matrices <- if (dir.exists(counts_dir)) list.files(counts_dir, pattern = "^rsem_.*_matrix.*\\.txt$", full.names = TRUE) else character(0)
-kallisto_available <- optional_quantifiers_enabled && (length(kallisto_sample_names) > 0 || length(kallisto_saved_matrices) > 0)
 rsem_available <- optional_quantifiers_enabled && ((dir.exists(rsem_dir) && length(list.files(rsem_dir, pattern = "\\.(genes|isoforms)\\.results$", recursive = TRUE)) > 0) || length(rsem_saved_matrices) > 0)
 deseq2_output_dirs <- c(deseq2_dir, deseq2_gene_name_dir)
-deseq2_available <- any(vapply(
-  deseq2_output_dirs,
-  function(d) dir.exists(d) && length(list.files(d, pattern = "^normalized_counts_.*\\.txt$", recursive = FALSE)) > 0,
-  logical(1)
-))
-gseapy_results_available <- function() {
-  dir.exists(gseapy_dir) && length(list.files(gseapy_dir, pattern = "report\\.gseapy\\..*\\.csv$", recursive = TRUE, full.names = TRUE)) > 0
-}
-gseapy_available <- gseapy_results_available()
-
-counts_only_mode <- isTRUE(get0("counts_only", ifnotfound = FALSE, inherits = TRUE))
-rna_stage_status <- if (counts_only_mode) {
-  data.frame(
-    stage = c("Design matrix", "Uploaded gene counts", "Differential expression", "Pathway analysis"),
-    status = ifelse(c(nrow(design_df) > 0, count_matrix_available, deseq2_available, gseapy_available), "Complete", "Not started"),
-    stringsAsFactors = FALSE
-  )
-} else if (optional_quantifiers_enabled) {
-  data.frame(
-    stage = c("Design matrix", "Initial QC", "Alignment", "Gene counts", "Differential expression", "Pathway analysis", "RSEM (optional)", "Kallisto (optional)"),
-    status = ifelse(
-      c(nrow(design_df) > 0, fastqc_raw_available || fastqc_trim_available, star_available, count_matrix_available,
-        deseq2_available, gseapy_available, rsem_available, kallisto_available),
-      "Complete", "Not started"
-    ),
-    stringsAsFactors = FALSE
-  )
-} else {
-  data.frame(
-    stage = c("Design matrix", "Initial QC", "Alignment", "Gene counts", "Differential expression", "Pathway analysis"),
-    status = ifelse(
-      c(nrow(design_df) > 0, fastqc_raw_available || fastqc_trim_available, star_available, count_matrix_available,
-        deseq2_available, gseapy_available),
-      "Complete", "Not started"
-    ),
-    stringsAsFactors = FALSE
-  )
-}
 
 human_bytes <- function(bytes) {
   bytes <- suppressWarnings(as.numeric(bytes))
@@ -485,42 +391,62 @@ rna_result_file_catalog <- function(root = data_dir, sample_ids = character(0)) 
   )
 }
 
-rna_result_total_size <- if (dir.exists(data_dir)) {
-  paths <- list.files(data_dir, recursive = TRUE, full.names = TRUE, all.files = FALSE)
-  paths <- paths[file.exists(paths) & !dir.exists(paths)]
-  sum(file.info(paths)$size, na.rm = TRUE)
-} else 0
-
 design_samples <- unique(as.character(design_df$sample))
 design_samples <- design_samples[!is.na(design_samples) & nzchar(design_samples)]
-fallback_sample_sources <- unique(c(
-  setdiff(colnames(star_summary_df), "metric"),
-  setdiff(colnames(count_matrix_df), "Geneid"),
-  available_qc_samples(fastqc_dir),
-  available_qc_samples(fastqc_cutadapt_dir),
-  if (kallisto_available) kallisto_sample_names else character(0),
-  if (rsem_available) list.files(rsem_dir, full.names = FALSE) else character(0)
-))
-fallback_sample_sources <- fallback_sample_sources[
-  !is.na(fallback_sample_sources) &
-    nzchar(fallback_sample_sources) &
-    !grepl("\\.(txt|tsv|csv|html|png|pdf)$", fallback_sample_sources, ignore.case = TRUE)
-]
-samples <- if (length(design_samples)) design_samples else sort(unique(fallback_sample_sources))
+samples <- if (length(design_samples)) design_samples else {
+  header <- safe_read_delim(count_matrix_path, nrows = 0L, check.names = FALSE, stringsAsFactors = FALSE)
+  feature_files <- list.files(featurecounts_dir, "_counts\\.txt$", recursive = TRUE, full.names = TRUE)
+  feature_samples <- ifelse(dirname(feature_files) == featurecounts_dir,
+                            sub("_counts\\.txt$", "", basename(feature_files)), basename(dirname(feature_files)))
+  fallback <- unique(c(setdiff(names(read_star_qc(file.path(data_dir, "star"), star_summary_path)), "metric"),
+                       names(header)[-1L], feature_samples, available_qc_samples(fastqc_dir),
+                       available_qc_samples(fastqc_cutadapt_dir), kallisto_sample_names,
+                       if (rsem_available) list.files(rsem_dir) else character()))
+  sort(fallback[!is.na(fallback) & nzchar(fallback) & !grepl("\\.(txt|tsv|csv|html|png|pdf)$", fallback, ignore.case = TRUE)])
+}
 rna_result_files <- rna_result_file_catalog(sample_ids = samples)
 default_show_trimmed <- if (fastqc_trim_available && !fastqc_raw_available) TRUE else if (fastqc_raw_available && !fastqc_trim_available) FALSE else fastqc_trim_available
-featurecounts_sample_choices <- setdiff(colnames(featurecounts_summary_df), "Status")
-if (length(samples)) {
-  design_ordered_featurecounts <- samples[samples %in% featurecounts_sample_choices]
-  other_featurecounts <- setdiff(featurecounts_sample_choices, design_ordered_featurecounts)
-  featurecounts_sample_choices <- c(design_ordered_featurecounts, other_featurecounts)
+result_resource_prefix <- function(folder) {
+  prefix <- paste0("rna-", digest::digest(folder, algo = "xxhash64"))
+  if (dir.exists(folder) && !prefix %in% names(resourcePaths())) addResourcePath(prefix, folder)
+  prefix
 }
 
-if (dir.exists(fastqc_dir)) addResourcePath("fastqc_results", fastqc_dir)
-if (dir.exists(fastqc_cutadapt_dir)) addResourcePath("fastqc_cutadapt_results", fastqc_cutadapt_dir)
-if (dir.exists(deseq2_dir)) addResourcePath("deseq2_results", deseq2_dir)
-if (dir.exists(deseq2_gene_name_dir)) addResourcePath("deseq2_gene_name_results", deseq2_gene_name_dir)
-if (dir.exists(gseapy_dir)) addResourcePath("gseapy_results", gseapy_dir)
+result_file_url <- function(folder, relative) {
+  encoded <- vapply(strsplit(enc2utf8(relative), "/", fixed = TRUE), function(parts) {
+    paste(vapply(parts, utils::URLencode, character(1), reserved = TRUE, repeated = TRUE), collapse = "/")
+  }, character(1))
+  info <- file.info(file.path(folder, relative), extra_cols = FALSE)
+  paste0(result_resource_prefix(folder), "/", encoded,
+         "?v=", sprintf("%.6f", as.numeric(info$mtime)), "-", info$size)
+}
+
+rna_result_stamps <- function() {
+  metadata <- function(paths) {
+    paths <- sort(unique(as.character(paths)))
+    info <- file.info(paths, extra_cols = FALSE)
+    keep <- !is.na(info$size) & !info$isdir
+    data.frame(path = paths[keep], size = info$size[keep], modified = as.numeric(info$mtime[keep]))
+  }
+  gsea <- list.files(gseapy_dir, pattern = "\\.(csv|png|jpg|jpeg|svg|pdf)$", recursive = TRUE, full.names = TRUE)
+  reports <- grepl("^report\\.gseapy\\..*\\.csv$", basename(gsea))
+  list(
+    star = metadata(c(star_summary_path, list.files(file.path(data_dir, "star"), "Log\\.final\\.out$", recursive = TRUE, full.names = TRUE))),
+    counts = metadata(c(count_matrix_path, featurecounts_summary_path,
+                        list.files(file.path(data_dir, "featurecounts"), "_counts\\.txt(\\.summary)?$", recursive = TRUE, full.names = TRUE))),
+    deseq = metadata(list.files(deseq2_output_dirs, "^(DEG_|normalized_counts_|pca_).+\\.(txt|png|rds)$", full.names = TRUE)),
+    gsea = metadata(gsea[reports]),
+    gsea_plots = metadata(gsea[!reports & !grepl("\\.(csv|rendered\\.png)$", gsea)]),
+    rsem = metadata(if (optional_quantifiers_enabled) c(
+      list.files(rsem_dir, "\\.(genes|isoforms)\\.results$", recursive = TRUE, full.names = TRUE),
+      list.files(counts_dir, "^rsem_.*\\.txt$", full.names = TRUE))),
+    kallisto = metadata(if (optional_quantifiers_enabled) c(
+      list.files(kallisto_dir, "^abundance\\.tsv$", recursive = TRUE, full.names = TRUE),
+      list.files(kallisto_dir, "^kallisto_transcript_matrix.*\\.(tsv|txt)$", full.names = TRUE),
+      list.files(counts_dir, "^kallisto_.*\\.txt$", full.names = TRUE))),
+    fastqc = metadata(list.files(c(fastqc_dir, fastqc_cutadapt_dir), "_(fastqc|screen)\\.html$", full.names = TRUE))
+  )
+}
 if (!is.null(logo_csl_path)) addResourcePath("logo_csl_asset", dirname(logo_csl_path))
 if (!is.null(logo_path)) addResourcePath("logo_asset", dirname(logo_path))
 
@@ -561,7 +487,7 @@ qc_file_map <- function(sample_name, read_name = c("R1", "R2"), trimmed = FALSE)
   )
 }
 
-iframe_or_message <- function(path, resource_prefix, height = "calc(100vh - 210px)", missing_message = NULL) {
+iframe_or_message <- function(path, height = "calc(100vh - 210px)", missing_message = NULL) {
   if (!file.exists(path)) {
     return(tags$p(value_or(missing_message, sprintf("Missing file: %s", basename(path)))))
   }
@@ -569,7 +495,7 @@ iframe_or_message <- function(path, resource_prefix, height = "calc(100vh - 210p
   height_css <- if (is.numeric(height)) paste0(height, "px") else height
   tags$iframe(
     class = "qc-report-frame",
-    src = file.path(resource_prefix, rel),
+    src = result_file_url(dirname(path), rel),
     onload = "window.cslBindFastqcLinks && window.cslBindFastqcLinks(this);",
     style = sprintf("width: 100%%; height: %s; min-height: 680px; border: 1px solid #d7e0ea;", height_css)
   )
@@ -1160,45 +1086,55 @@ pathway_pdf_relpath <- function(treatment_value, control_value, collection, path
   expected <- paste0(unique(c(pathway_name, sanitize_filename(pathway_name))), suffix)
   hits <- files[basename(files) %in% expected]
   if (!length(hits)) return(NULL)
-  file.path("gseapy_results", substring(hits[1], nchar(gseapy_dir) + 2L))
+  substring(hits[1], nchar(gseapy_dir) + 2L)
 }
 
 
-pdf_render_relpath <- function(resource_rel) {
-  if (is.null(resource_rel)) return(NULL)
-  rel <- sub("^gseapy_results/", "", resource_rel)
-  base_rel <- tools::file_path_sans_ext(rel)
-  for (ext in c(".png", ".jpg", ".jpeg", ".svg")) {
-    existing_rel <- paste0(base_rel, ext)
-    if (file.exists(file.path(gseapy_dir, existing_rel))) return(file.path("gseapy_results", existing_rel))
-  }
-
+pdf_preview_url <- function(rel) {
   full_pdf <- file.path(gseapy_dir, rel)
-  if (!file.exists(full_pdf)) return(NULL)
-  png_rel <- paste0(base_rel, ".rendered.png")
-  full_png <- file.path(gseapy_dir, png_rel)
-  if (!file.exists(full_png)) {
-    dir.create(dirname(full_png), recursive = TRUE, showWarnings = FALSE)
-    if (requireNamespace("pdftools", quietly = TRUE)) {
-      tryCatch(
-        pdftools::pdf_convert(full_pdf, format = "png", pages = 1, dpi = 300, filenames = full_png),
-        error = function(e) NULL
-      )
+  source <- file.info(full_pdf, extra_cols = FALSE)
+  if (is.na(source$size) || source$size <= 0) return(NULL)
+  base_rel <- tools::file_path_sans_ext(rel)
+  for (ext in c(".png", ".jpg", ".jpeg", ".svg", ".rendered.png")) {
+    existing_rel <- paste0(base_rel, ext)
+    image <- file.info(file.path(gseapy_dir, existing_rel), extra_cols = FALSE)
+    if (!is.na(image$size) && image$size > 0 && image$mtime >= source$mtime) {
+      return(result_file_url(gseapy_dir, existing_rel))
     }
   }
-  if (!file.exists(full_png) && requireNamespace("magick", quietly = TRUE)) {
-    tryCatch({
-      img <- magick::image_read_pdf(full_pdf, density = 300)
-      magick::image_write(img[1], path = full_png, format = "png")
-    }, error = function(e) NULL)
+
+  # Imported project files can be read-only. Publish only finished previews,
+  # under a new URL for each version of the PDF.
+  cache_dir <- file.path(tempdir(), "codespring-gsea-previews")
+  if (!dir.exists(cache_dir) && !dir.create(cache_dir, showWarnings = FALSE)) return(NULL)
+  key <- digest::digest(list(normalizePath(full_pdf), source$size, as.numeric(source$mtime)), algo = "xxhash64")
+  name <- paste0(key, ".png")
+  cached <- file.path(cache_dir, name)
+  if (file.exists(cached)) return(result_file_url(cache_dir, name))
+  staged <- tempfile(tmpdir = cache_dir, fileext = ".png")
+  on.exit(unlink(staged), add = TRUE)
+  converted <- FALSE
+  if (requireNamespace("pdftools", quietly = TRUE)) {
+    converted <- tryCatch({
+      pdftools::pdf_convert(full_pdf, format = "png", pages = 1, dpi = 300, filenames = staged)
+      TRUE
+    }, error = function(e) FALSE)
   }
-  if (!file.exists(full_png) && nzchar(Sys.which("pdftoppm"))) {
-    tryCatch(
-      system2("pdftoppm", c("-png", "-r", "300", "-singlefile", full_pdf, tools::file_path_sans_ext(full_png))),
-      error = function(e) NULL
+  if (!converted && requireNamespace("magick", quietly = TRUE)) {
+    converted <- tryCatch({
+      img <- magick::image_read_pdf(full_pdf, pages = 1, density = 300)
+      magick::image_write(img, path = staged, format = "png")
+      TRUE
+    }, error = function(e) FALSE)
+  }
+  if (!converted && nzchar(Sys.which("pdftoppm"))) {
+    converted <- tryCatch(
+      system2("pdftoppm", c("-f", "1", "-l", "1", "-png", "-r", "300", "-singlefile",
+                             shQuote(full_pdf), shQuote(tools::file_path_sans_ext(staged)))) == 0L,
+      error = function(e) FALSE
     )
   }
-  if (!file.exists(full_png) && nzchar(Sys.which("python3"))) {
+  if (!converted && nzchar(Sys.which("python3"))) {
     py <- paste(
       "import sys",
       "pdf, out = sys.argv[1], sys.argv[2]",
@@ -1209,9 +1145,16 @@ pdf_render_relpath <- function(resource_rel) {
       "sys.exit(1)",
       sep = "\n"
     )
-    tryCatch(system2("python3", c("-c", py, full_pdf, full_png), stdout = FALSE, stderr = FALSE), error = function(e) NULL)
+    converted <- tryCatch(
+      system2("python3", c("-c", shQuote(py), shQuote(full_pdf), shQuote(staged)), stdout = FALSE, stderr = FALSE) == 0L,
+      error = function(e) FALSE
+    )
   }
-  if (file.exists(full_png)) file.path("gseapy_results", png_rel) else NULL
+  after <- file.info(full_pdf, extra_cols = FALSE)
+  if (!converted || !file.exists(staged) || file.size(staged) <= 0 ||
+      !identical(source[c("mtime", "size")], after[c("mtime", "size")])) return(NULL)
+  if (!file.rename(staged, cached)) return(NULL)
+  result_file_url(cache_dir, name)
 }
 
 js_string <- function(x) {
@@ -1305,18 +1248,15 @@ infer_completed_compare_col <- function(treatment_value, control_value) {
 }
 
 completed_deseq_comparisons <- function() {
-  files <- if (dir.exists(deseq2_dir)) {
-    list.files(deseq2_dir, pattern = "^normalized_counts_.*\\(ref\\)\\.txt$", full.names = TRUE)
-  } else {
-    character(0)
-  }
+  files <- list.files(deseq2_output_dirs, pattern = "^normalized_counts_.*\\(ref\\)\\.txt$", full.names = TRUE)
   rows <- lapply(files, function(path) {
     hit <- regmatches(basename(path), regexec("^normalized_counts_(.*)_vs_(.*)\\(ref\\)\\.txt$", basename(path)))[[1]]
     if (length(hit) != 3L) return(NULL)
     treatment <- hit[[2]]
     control <- hit[[3]]
-    deg_path <- deg_table_path(treatment, control, "gene_id")
-    if (!file.exists(deg_path) || file.info(deg_path)$size <= 0 || file.info(path)$size <= 0) return(NULL)
+    deg_path <- file.path(dirname(path), sub("^normalized_counts_", "DEG_", basename(path)))
+    sizes <- file.size(c(deg_path, path))
+    if (anyNA(sizes) || any(sizes <= 0)) return(NULL)
     compare_col <- infer_completed_compare_col(treatment, control)
     if (!nzchar(compare_col)) return(NULL)
     data.frame(compare_col = compare_col, treatment = treatment, control = control, stringsAsFactors = FALSE)
@@ -1363,12 +1303,15 @@ completed_controls <- function(catalog, compare_col, treatment) {
 
 deg_table_raw_label_mode <- function(treatment_value, control_value) {
   path <- deg_table_path(treatment_value, control_value, "gene_id")
+  if (!file.exists(path) && file.exists(deg_table_path(treatment_value, control_value, "gene_name"))) return("gene_name")
   df <- read_deg_table(path)
   if (is.null(df) || !"gene_label" %in% colnames(df) || !nrow(df)) return("gene_id")
   if (looks_like_gene_id(df$gene_label)) "gene_id" else "gene_name"
 }
 
 deg_table_label_choices <- function(treatment_value, control_value) {
+  if (!file.exists(deg_table_path(treatment_value, control_value, "gene_id")) &&
+      file.exists(deg_table_path(treatment_value, control_value, "gene_name"))) return(c("Gene name" = "gene_name"))
   raw_mode <- deg_table_raw_label_mode(treatment_value, control_value)
   if (identical(raw_mode, "gene_name") && !file.exists(deg_table_path(treatment_value, control_value, "gene_name"))) {
     return(c("Gene name" = "gene_name"))
@@ -1403,6 +1346,7 @@ normalized_counts_gene_name_path <- function(treatment_value, control_value) {
 
 normalized_counts_raw_label_mode <- function(treatment_value, control_value) {
   path <- normalized_counts_path(treatment_value, control_value, "gene_id")
+  if (!file.exists(path) && file.exists(normalized_counts_path(treatment_value, control_value, "gene_name"))) return("gene_name")
   df <- read_normalized_counts(path)
   if (is.null(df) || !"gene_label" %in% colnames(df) || !nrow(df)) return("gene_id")
   if (looks_like_gene_id(df$gene_label)) "gene_id" else "gene_name"
@@ -1410,6 +1354,8 @@ normalized_counts_raw_label_mode <- function(treatment_value, control_value) {
 
 normalized_counts_label_choices <- function(treatment_value, control_value) {
   if (identical(configured_species, "maize")) return(c("Gene ID" = "gene_id"))
+  if (!file.exists(normalized_counts_path(treatment_value, control_value, "gene_id")) &&
+      file.exists(normalized_counts_path(treatment_value, control_value, "gene_name"))) return(c("Gene name" = "gene_name"))
   raw_mode <- normalized_counts_raw_label_mode(treatment_value, control_value)
   if (identical(raw_mode, "gene_name") && !file.exists(normalized_counts_path(treatment_value, control_value, "gene_name"))) {
     return(c("Gene name" = "gene_name"))
@@ -1859,7 +1805,7 @@ qc_subtabs <- list(
     "STAR",
     sidebarLayout(
       sidebarPanel(
-        selectInput("star_sample", "STAR sample", choices = samples, selected = first_or_null(samples), selectize = FALSE),
+        selectInput("star_sample", "STAR sample", choices = character(0), selectize = FALSE),
         selectInput("star_sample_sort_col", "Sort sample columns by", choices = comparison_columns, selected = if ("treatment" %in% comparison_columns) "treatment" else first_or_null(comparison_columns), selectize = FALSE),
         tags$hr(),
         helpText("Compact alignment metrics pulled from STAR summary output.")
@@ -1880,7 +1826,7 @@ qc_subtabs <- list(
     "FeatureCounts QC",
     sidebarLayout(
       sidebarPanel(
-        selectInput("featurecounts_qc_sample", "FeatureCounts sample", choices = featurecounts_sample_choices, selected = first_or_null(featurecounts_sample_choices), selectize = FALSE),
+        selectInput("featurecounts_qc_sample", "FeatureCounts sample", choices = character(0), selectize = FALSE),
         selectInput("featurecounts_qc_sample_sort_col", "Sort sample columns by", choices = comparison_columns, selected = if ("treatment" %in% comparison_columns) "treatment" else first_or_null(comparison_columns), selectize = FALSE)
       ),
       mainPanel(
@@ -2020,12 +1966,7 @@ rna_overview_tab <- tabPanel(
     span(class = "updated-note", "Live summary of saved pipeline outputs"),
     actionButton("refresh_rna_results", "Refresh results", class = "btn-primary")
   ),
-  div(class = "metric-grid",
-    div(class = "metric-card tone-blue", span("Disk space"), strong(human_bytes(rna_result_total_size)), tags$small("Total size of result files")),
-    div(class = "metric-card tone-green", span("Samples"), strong(format(length(samples), big.mark = ",")), tags$small("Saved design matrix")),
-    div(class = "metric-card tone-gold", span("Counted genes"), strong(format(nrow(count_matrix_nonzero_df), big.mark = ",")), tags$small("Nonzero featureCounts rows")),
-    div(class = "metric-card tone-purple", span("Result files"), strong(format(nrow(rna_result_files), big.mark = ",")), tags$small("Files under the project data folder"))
-  ),
+  uiOutput("rna_overview_metrics"),
   h4("Sample progress"),
   tags$p(class = "muted-note", "The same live sample-by-step visualization shown on the Progress page."),
   uiOutput("rna_overview_sample_progress_ui")
@@ -2266,15 +2207,15 @@ app_tabs <- list(
           id = "plot_subtab",
           tabPanel("PCA",
             div(class = "rna-figure rna-figure-standard", plotOutput("pca_plot", height = "100%")),
-            if (deseq2_available) plot_export_controls("pca", c(8, 6))),
+            conditionalPanel("output.rna_has_deseq_results", plot_export_controls("pca", c(8, 6)))),
           tabPanel("Volcano",
             div(class = "rna-volcano-view",
               div(class = "rna-figure", plotOutput("deg_volcano_plot", height = "100%")),
-              if (nrow(completed_deseq_catalog)) plot_export_controls("volcano", volcano_export_size))),
+              conditionalPanel("output.rna_has_deseq_results", plot_export_controls("volcano", volcano_export_size)))),
           tabPanel("Heatmap",
             div(class = "rna-heatmap-view",
               div(class = "rna-figure", plotOutput("deg_heatmap_plot", height = "100%")),
-              if (nrow(completed_deseq_catalog)) plot_export_controls("heatmap", heatmap_export_size)))
+              conditionalPanel("output.rna_has_deseq_results", plot_export_controls("heatmap", heatmap_export_size))))
         )
       )
     )
@@ -2963,13 +2904,13 @@ ui <- fluidPage(
 )
 
 server <- function(input, output, session) {
-  # The embedded viewer is rebuilt when the project changes or results refresh.
-  # Dispose the previous viewer's input handlers before reusing their IDs.
+  # Project switches reuse the input IDs. Release the previous project's observers.
   if (is.function(session$userData$csl_stop_rna_viewer)) session$userData$csl_stop_rna_viewer()
   observers <- list()
   session$userData$csl_stop_rna_viewer <- function() {
     for (observer in observers) observer$destroy()
     observers <<- list()
+    session$userData$csl_live_rna_results <- FALSE
   }
   track_observer <- function(observer) {
     observers[[length(observers) + 1L]] <<- observer
@@ -2984,7 +2925,56 @@ server <- function(input, output, session) {
     track_observer(shiny::observeEvent(..., event.env = caller, handler.env = caller))
   }
   gtf_cache <- reactiveValues(mouse = NULL, human = NULL, maize = NULL)
+  session$userData$csl_live_rna_results <- TRUE
   rna_result_files_state <- reactiveVal(rna_result_files)
+  stamps <- reactiveValues()
+  result_stamp <- function(group) stamps[[group]]
+  observe({
+    parent_tab <- input$web_main_tabs
+    if (!is.null(parent_tab) && !identical(parent_tab, "Results Explorer")) return()
+    input$refresh_rna_results
+    invalidateLater(20000, session)
+    current <- rna_result_stamps()
+    for (group in names(current)) stamps[[group]] <- current[[group]]
+  })
+  observe({
+    req(identical(input$main_tabs, "Overview") || identical(input$main_tabs, "Files"))
+    parent_tab <- input$web_main_tabs
+    if (!is.null(parent_tab) && !identical(parent_tab, "Results Explorer")) return()
+    input$refresh_rna_results
+    reactiveValuesToList(stamps)
+    rna_result_files_state(rna_result_file_catalog(sample_ids = samples))
+  })
+  output$rna_overview_metrics <- renderUI({
+    files <- rna_result_files_state()
+    div(class = "metric-grid",
+      div(class = "metric-card tone-blue", span("Disk space"), strong(human_bytes(sum(files$Bytes, na.rm = TRUE))), tags$small("Total size of result files")),
+      div(class = "metric-card tone-green", span("Samples"), strong(format(length(samples), big.mark = ",")), tags$small("Saved design matrix")),
+      div(class = "metric-card tone-gold", span("Counted genes"), strong(format(NROW(nonzero_counts()), big.mark = ",")), tags$small("Nonzero featureCounts rows")),
+      div(class = "metric-card tone-purple", span("Result files"), strong(format(NROW(files), big.mark = ",")), tags$small("Files under the project data folder"))
+    )
+  })
+  keep_choice <- function(id, choices, default = first_or_null(choices)) {
+    chosen <- isolate(input[[id]])
+    if (length(chosen) == 1L && chosen %in% choices) chosen else default
+  }
+  completed_deseq_catalog <- reactive({
+    result_stamp("deseq")
+    completed_deseq_comparisons()
+  })
+  completed_gsea_catalog <- reactive({
+    result_stamp("gsea")
+    completed_gsea_comparisons()
+  })
+  update_comparison_columns <- function(ids, catalog) {
+    choices <- unique(catalog$compare_col)
+    default <- if ("treatment" %in% choices) "treatment" else first_or_null(choices)
+    for (id in ids) updateSelectInput(session, id, choices = choices, selected = keep_choice(id, choices, default))
+  }
+  observe(update_comparison_columns(c("deseq_compare_col", "deg_compare_col", "plot_compare_col"), completed_deseq_catalog()))
+  observe(update_comparison_columns("gsea_compare_col", completed_gsea_catalog()))
+  output$rna_has_deseq_results <- reactive(NROW(completed_deseq_catalog()) > 0L)
+  outputOptions(output, "rna_has_deseq_results", suspendWhenHidden = FALSE)
   selected_rna_download_path <- reactiveVal("")
   pending_rna_delete_path <- reactiveVal("")
 
@@ -3295,38 +3285,23 @@ server <- function(input, output, session) {
     list(ok = TRUE, message = sprintf("Saved gene-name DEG table (%s IDs mapped) to %s.", mapped, out_path), path = out_path)
   }
 
-  aggregate_gene_name_df <- function(df, label_col = "gene_name", keep_cols = character(0)) {
-    if (is.null(df) || !nrow(df) || !label_col %in% colnames(df)) return(df)
-    df <- df[!is.na(df[[label_col]]) & nzchar(as.character(df[[label_col]])), , drop = FALSE]
-    sample_cols <- setdiff(colnames(df), unique(c(label_col, keep_cols, "gene_id", "Geneid", "transcript_id", "target_id", "gene_symbol", "transcript_name", "biotype")))
-    numeric_cols <- sample_cols[vapply(df[, sample_cols, drop = FALSE], function(x) any(!is.na(suppressWarnings(as.numeric(x)))), logical(1))]
-    if (!length(numeric_cols)) return(df)
-    for (col in numeric_cols) df[[col]] <- suppressWarnings(as.numeric(df[[col]]))
-    agg <- aggregate(df[, numeric_cols, drop = FALSE], by = list(df[[label_col]]), FUN = sum, na.rm = TRUE)
-    colnames(agg)[1] <- label_col
-    agg[order(agg[[label_col]]), , drop = FALSE]
-  }
-
   aggregated_gene_name_matrix_path <- function(path) {
     sub("(\\.txt|\\.tsv)$", "_aggregated.txt", gene_name_matrix_path(path))
   }
 
-  save_aggregated_gene_name_matrix <- function(path, mode = c("rsem", "kallisto", "featurecounts", "deseq")) {
-    mode <- match.arg(mode)
-    gene_path <- gene_name_matrix_path(path)
-    if (!file.exists(gene_path)) {
-      saved <- save_gene_name_matrix(path, mode)
-      if (!isTRUE(saved$ok)) return(saved)
-      gene_path <- saved$path
-    }
-    df <- read_saved_count_matrix(gene_path)
-    if (is.null(df) || !nrow(df) || !"gene_name" %in% colnames(df)) {
-      return(list(ok = FALSE, message = "Gene-name matrix was not found or did not contain a gene_name column.", path = NA_character_))
-    }
-    out <- aggregate_gene_name_df(df, "gene_name")
-    out_file <- aggregated_gene_name_matrix_path(path)
-    write.table(out, out_file, sep = "\t", quote = FALSE, row.names = FALSE)
-    list(ok = TRUE, message = sprintf("Saved duplicate-combined gene-name matrix with %s genes to %s.", nrow(out), out_file), path = out_file)
+  selected_deseq_file <- function(treatment, control, label_mode, kind) {
+    result_stamp("deseq")
+    is_counts <- identical(kind, "normalized_counts")
+    path_for <- if (is_counts) normalized_counts_path else deg_table_path
+    base <- path_for(treatment, control, "gene_id")
+    if (!identical(label_mode, "gene_name")) return(base)
+    named <- path_for(treatment, control, "gene_name")
+    if (file.exists(named)) return(named)
+    source_mode <- if (is_counts) normalized_counts_raw_label_mode else deg_table_raw_label_mode
+    if (identical(source_mode(treatment, control), "gene_name")) return(base)
+    convert <- if (is_counts) save_normalized_counts_gene_names else save_deg_gene_names
+    converted <- convert(treatment, control)
+    if (isTRUE(converted$ok) && file.exists(converted$path)) converted$path else base
   }
 
   save_gene_name_matrix <- function(path, mode = c("rsem", "kallisto", "featurecounts", "deseq")) {
@@ -3386,19 +3361,23 @@ server <- function(input, output, session) {
     list(ok = TRUE, message = sprintf("Saved %s gene-name matrix (%s IDs mapped) to %s.", label, mapped, out_file), path = out_file)
   }
 
-  current_resource_prefix <- reactive({
-    if (isTRUE(input$show_trimmed)) "fastqc_cutadapt_results" else "fastqc_results"
-  })
-
   qc_mode_label <- reactive({
     if (isTRUE(input$show_trimmed)) "trimmed" else "untrimmed"
   })
+  observe({
+    qc_files <- result_stamp("fastqc")$path
+    if (!length(qc_files) || length(design_samples)) return()
+    ids <- union(samples, union(available_qc_samples(fastqc_dir), available_qc_samples(fastqc_cutadapt_dir)))
+    updateSelectInput(session, "sample", choices = ids, selected = keep_choice("sample", ids))
+  })
 
   qc_mode_available <- reactive({
-    if (isTRUE(input$show_trimmed)) fastqc_trim_available else fastqc_raw_available
+    files <- result_stamp("fastqc")$path
+    any(dirname(files) == if (isTRUE(input$show_trimmed)) fastqc_cutadapt_dir else fastqc_dir)
   })
 
   current_files <- reactive({
+    result_stamp("fastqc")
     if (is.null(input$sample) || !nzchar(input$sample)) return(NULL)
     list(
       r1 = qc_file_map(input$sample, "R1", trimmed = isTRUE(input$show_trimmed)),
@@ -3407,7 +3386,7 @@ server <- function(input, output, session) {
   })
 
   output$qc_status_ui <- renderUI({
-    if (!fastqc_raw_available && !fastqc_trim_available) {
+    if (!NROW(result_stamp("fastqc"))) {
       return(status_box("FastQC has not been run yet.", "warning"))
     }
     if (!qc_mode_available()) {
@@ -3422,47 +3401,60 @@ server <- function(input, output, session) {
   output$r1_fastqc_ui <- renderUI({
     if (is.null(current_files())) return(tags$p("No sample selected."))
     if (!qc_mode_available()) return(tags$p(sprintf("QC has not been run on %s reads.", qc_mode_label())))
-    iframe_or_message(current_files()$r1$fastqc, current_resource_prefix(), missing_message = sprintf("FastQC has not been generated yet for %s R1 (%s reads).", input$sample, qc_mode_label()))
+    iframe_or_message(current_files()$r1$fastqc, missing_message = sprintf("FastQC has not been generated yet for %s R1 (%s reads).", input$sample, qc_mode_label()))
   })
 
   output$r1_screen_ui <- renderUI({
     if (is.null(current_files())) return(tags$p("No sample selected."))
     if (!qc_mode_available()) return(tags$p(sprintf("QC has not been run on %s reads.", qc_mode_label())))
-    iframe_or_message(current_files()$r1$screen, current_resource_prefix(), missing_message = sprintf("FastQ Screen has not been generated yet for %s R1 (%s reads).", input$sample, qc_mode_label()))
+    iframe_or_message(current_files()$r1$screen, missing_message = sprintf("FastQ Screen has not been generated yet for %s R1 (%s reads).", input$sample, qc_mode_label()))
   })
 
   output$r2_fastqc_ui <- renderUI({
     if (is.null(current_files())) return(tags$p("No sample selected."))
     if (!qc_mode_available()) return(tags$p(sprintf("QC has not been run on %s reads.", qc_mode_label())))
-    iframe_or_message(current_files()$r2$fastqc, current_resource_prefix(), missing_message = sprintf("FastQC has not been generated yet for %s R2 (%s reads).", input$sample, qc_mode_label()))
+    iframe_or_message(current_files()$r2$fastqc, missing_message = sprintf("FastQC has not been generated yet for %s R2 (%s reads).", input$sample, qc_mode_label()))
   })
 
   output$r2_screen_ui <- renderUI({
     if (is.null(current_files())) return(tags$p("No sample selected."))
     if (!qc_mode_available()) return(tags$p(sprintf("QC has not been run on %s reads.", qc_mode_label())))
-    iframe_or_message(current_files()$r2$screen, current_resource_prefix(), missing_message = sprintf("FastQ Screen has not been generated yet for %s R2 (%s reads).", input$sample, qc_mode_label()))
+    iframe_or_message(current_files()$r2$screen, missing_message = sprintf("FastQ Screen has not been generated yet for %s R2 (%s reads).", input$sample, qc_mode_label()))
+  })
+
+  star_qc <- reactive({
+    result_stamp("star")
+    read_star_qc(file.path(data_dir, "star"), star_summary_path)
+  })
+  observe({
+    choices <- setdiff(names(star_qc()), "metric")
+    choices <- union(intersect(samples, choices), choices)
+    selected <- isolate(input$star_sample)
+    if (!length(selected) || !selected %in% choices) selected <- utils::head(choices, 1L)
+    updateSelectInput(session, "star_sample", choices = choices, selected = selected)
   })
 
   output$star_status_ui <- renderUI({
-    if (!star_available) {
+    if (!NROW(star_qc())) {
       return(status_box("STAR alignment summary has not been generated yet.", "warning"))
     }
     NULL
   })
 
   star_summary_table_df <- reactive({
-    req(star_available)
-    order_sample_columns(star_summary_df, annotation_col = value_or(input$star_sample_sort_col, "__alpha__"), design_df = design_df, id_cols = c("metric"))
+    summary <- star_qc()
+    req(NROW(summary) > 0L)
+    order_sample_columns(summary, annotation_col = value_or(input$star_sample_sort_col, "__alpha__"), design_df = design_df, id_cols = c("metric"))
   })
 
   star_sample_table_df <- reactive({
-    req(star_available)
-    req(input$star_sample)
+    summary <- star_qc()
+    req(NROW(summary) > 0L, input$star_sample)
     sample_col <- input$star_sample
-    req(sample_col %in% colnames(star_summary_df))
+    req(sample_col %in% names(summary))
     data.frame(
-      Metric = star_summary_df$metric,
-      Value = star_summary_df[[sample_col]],
+      Metric = summary$metric,
+      Value = summary[[sample_col]],
       check.names = FALSE,
       stringsAsFactors = FALSE
     )
@@ -3495,29 +3487,38 @@ server <- function(input, output, session) {
     content = function(file) write_csv_download(safe_download_df(star_sample_table_df()), file)
   )
 
+  raw_count_matrix <- reactive({
+    result_stamp("counts")
+    read_featurecounts_table(featurecounts_dir, count_matrix_path)
+  })
+  nonzero_counts <- reactive(nonzero_count_rows(raw_count_matrix()))
+  counts_qc <- reactive({
+    result_stamp("counts")
+    read_featurecounts_qc(featurecounts_dir, featurecounts_summary_path, raw_count_matrix())
+  })
+  observe({
+    cols <- setdiff(names(counts_qc()), "Status")
+    choices <- union(intersect(samples, cols), cols)
+    updateSelectInput(session, "featurecounts_qc_sample", choices = choices,
+                      selected = keep_choice("featurecounts_qc_sample", choices, utils::head(choices, 1L)))
+  })
   output$featurecounts_qc_status_ui <- renderUI({
-    if (!featurecounts_available) {
-      return(status_box("FeatureCounts summary has not been generated yet.", "warning"))
-    }
+    if (!NROW(counts_qc())) return(status_box("FeatureCounts summary has not been generated yet.", "warning"))
     NULL
   })
 
   featurecounts_summary_table_df <- reactive({
-    req(featurecounts_available)
-    order_sample_columns(featurecounts_summary_df, annotation_col = value_or(input$featurecounts_qc_sample_sort_col, "__alpha__"), design_df = design_df, id_cols = c("Status"))
+    qc <- counts_qc()
+    req(NROW(qc) > 0L)
+    order_sample_columns(qc, annotation_col = value_or(input$featurecounts_qc_sample_sort_col, "__alpha__"),
+                         design_df = design_df, id_cols = "Status")
   })
 
   featurecounts_sample_table_df <- reactive({
-    req(featurecounts_available)
-    req(input$featurecounts_qc_sample)
+    qc <- counts_qc()
     sample_col <- input$featurecounts_qc_sample
-    req(sample_col %in% colnames(featurecounts_summary_df))
-    data.frame(
-      Status = featurecounts_summary_df$Status,
-      Value = featurecounts_summary_df[[sample_col]],
-      check.names = FALSE,
-      stringsAsFactors = FALSE
-    )
+    req(NROW(qc) > 0L, sample_col, sample_col %in% names(qc))
+    data.frame(Status = qc$Status, Value = qc[[sample_col]], check.names = FALSE, stringsAsFactors = FALSE)
   })
 
   if (DT_AVAILABLE) {
@@ -3548,23 +3549,8 @@ server <- function(input, output, session) {
   )
 
   featurecounts_raw_label_mode <- function() {
-    if (!count_matrix_available || !"Geneid" %in% colnames(count_matrix_nonzero_df)) return("gene_id")
-    if (looks_like_gene_id(count_matrix_nonzero_df$Geneid)) "gene_id" else "gene_name"
-  }
-
-  save_featurecounts_existing_gene_names <- function() {
-    out_path <- aggregated_gene_name_matrix_path(count_matrix_path)
-    if (file.exists(out_path)) {
-      return(list(ok = TRUE, message = sprintf("Using saved duplicate-combined gene-name count matrix: %s", out_path), path = out_path))
-    }
-    df <- count_matrix_nonzero_df
-    if (is.null(df) || !nrow(df) || !"Geneid" %in% colnames(df)) {
-      return(list(ok = FALSE, message = "Raw count matrix was not available.", path = NA_character_))
-    }
-    colnames(df)[colnames(df) == "Geneid"] <- "gene_name"
-    df <- aggregate_display_matrix(df, "gene_name")
-    write.table(df, out_path, sep = "\t", quote = FALSE, row.names = FALSE)
-    list(ok = TRUE, message = sprintf("Saved duplicate-combined gene-name count matrix to %s.", out_path), path = out_path)
+    if (!NROW(raw_count_matrix()) || !"Geneid" %in% colnames(nonzero_counts())) return("gene_id")
+    if (looks_like_gene_id(nonzero_counts()$Geneid)) "gene_id" else "gene_name"
   }
 
   output$featurecounts_label_mode_ui <- renderUI({
@@ -3581,83 +3567,73 @@ server <- function(input, output, session) {
     selectInput("featurecounts_label_mode", "Gene label", choices = choices, selected = selected, selectize = FALSE)
   })
 
-  output$featurecounts_convert_ui <- renderUI({
-    if (!count_matrix_available) return(NULL)
-    if (identical(value_or(input$featurecounts_label_mode, "gene_id"), "gene_name")) {
-      converted_path <- gene_name_matrix_path(count_matrix_path)
-      aggregated_path <- aggregated_gene_name_matrix_path(count_matrix_path)
-      if (identical(featurecounts_raw_label_mode(), "gene_name")) {
-        tags$span(class = "tiny-note", "featureCounts was run with gene_name; using gene names directly.")
-      } else if (file.exists(aggregated_path)) {
-        tags$span(class = "tiny-note", "Using saved gene-name count matrix.")
-      } else if (file.exists(converted_path)) {
-        tags$span(class = "tiny-note", "Using saved gene-name count matrix.")
-      } else {
-        tags$span(class = "tiny-note", "Gene-name count matrix will be saved automatically.")
+  featurecounts_named_df <- reactive({
+    raw <- nonzero_counts()
+    if (!NROW(raw)) return(NULL)
+    path <- aggregated_gene_name_matrix_path(count_matrix_path)
+    converted_path <- gene_name_matrix_path(count_matrix_path)
+    stamp <- result_stamp("counts")
+    inputs <- if (NROW(stamp)) stamp[!grepl("\\.summary$", stamp$path) & stamp$path != featurecounts_summary_path, ] else NULL
+    newest <- if (NROW(inputs)) max(inputs$modified) else as.numeric(file.mtime(count_matrix_path))
+    expected <- setdiff(names(raw), "Geneid")
+    for (candidate in c(path, converted_path)) {
+      if (!file.exists(candidate) || !is.finite(newest) || as.numeric(file.mtime(candidate)) < newest) next
+      saved <- read_saved_count_matrix(candidate)
+      if ("gene_name" %in% names(saved) && setequal(setdiff(names(saved), "gene_name"), expected)) {
+        names(saved)[match("gene_name", names(saved))] <- "Geneid"
+        if (identical(candidate, converted_path)) saved <- aggregate_display_matrix(saved, "Geneid")
+        return(saved)
       }
+    }
+    if (identical(featurecounts_raw_label_mode(), "gene_id")) {
+      ids <- raw$Geneid
+      mapped <- convert_gene_labels(ids, get_gtf_map(detect_species_from_ids(ids)))$values
+      if (!any(mapped != ids, na.rm = TRUE)) return(NULL)
+      raw$Geneid <- mapped
+    }
+    named <- aggregate_display_matrix(raw, "Geneid")
+    # Preserve the saved gene-name matrix for native projects once the
+    # aggregate exists. While samples finish, the current display is in memory.
+    if (file.exists(count_matrix_path) && !nzchar(plot_export_dir)) {
+      saved <- named
+      names(saved)[1L] <- "gene_name"
+      tmp <- tempfile("named-counts-", tmpdir = dirname(path))
+      on.exit(unlink(tmp), add = TRUE)
+      tryCatch({
+        write.table(saved, tmp, sep = "\t", quote = FALSE, row.names = FALSE)
+        file.rename(tmp, path)
+      }, error = function(e) FALSE)
+    }
+    named
+  })
+
+  output$featurecounts_convert_ui <- renderUI({
+    if (!NROW(raw_count_matrix()) || !identical(input$featurecounts_label_mode, "gene_name")) return(NULL)
+    if (identical(featurecounts_raw_label_mode(), "gene_name")) {
+      tags$span(class = "tiny-note", "featureCounts was run with gene_name; using gene names directly.")
     }
   })
 
   featurecounts_display_df <- reactive({
     if (identical(value_or(input$featurecounts_label_mode, "gene_id"), "gene_name")) {
-      aggregated_path <- aggregated_gene_name_matrix_path(count_matrix_path)
-      if (identical(featurecounts_raw_label_mode(), "gene_name")) {
-        if (!file.exists(aggregated_path)) {
-          save_featurecounts_existing_gene_names()
-        }
-        df <- read_saved_count_matrix(aggregated_path)
-        if (!is.null(df) && "gene_name" %in% colnames(df)) {
-          colnames(df)[colnames(df) == "gene_name"] <- "Geneid"
-          return(df)
-        }
-        return(aggregate_display_matrix(count_matrix_nonzero_df, "Geneid"))
-      }
-      if (!file.exists(aggregated_path)) {
-        save_aggregated_gene_name_matrix(count_matrix_path, "featurecounts")
-      }
-      df <- read_saved_count_matrix(aggregated_path)
-      if (!is.null(df) && "gene_name" %in% colnames(df)) {
-        colnames(df)[colnames(df) == "gene_name"] <- "Geneid"
-        return(df)
-      }
-      converted_path <- gene_name_matrix_path(count_matrix_path)
-      df <- read_saved_count_matrix(converted_path)
-      if (!is.null(df) && "gene_name" %in% colnames(df)) {
-        colnames(df)[colnames(df) == "gene_name"] <- "Geneid"
-        return(df)
-      }
+      named <- featurecounts_named_df()
+      if (!is.null(named)) return(named)
     }
-    count_matrix_nonzero_df
+    nonzero_counts()
   })
 
   output$featurecounts_status_ui <- renderUI({
-    if (!count_matrix_available) {
-      return(status_box("Raw count matrix has not been generated yet.", "warning"))
+    if (!NROW(raw_count_matrix())) return(status_box("Raw count matrix has not been generated yet.", "warning"))
+    if (identical(input$featurecounts_label_mode, "gene_name") && is.null(featurecounts_named_df())) {
+      return(status_box("Gene names could not be mapped. Showing the original identifiers.", "warning"))
     }
-    if (identical(value_or(input$featurecounts_label_mode, "gene_id"), "gene_name")) {
-      aggregated_path <- aggregated_gene_name_matrix_path(count_matrix_path)
-      converted_path <- gene_name_matrix_path(count_matrix_path)
-      tags$div(
-        style = "margin-bottom: 12px; padding: 10px 12px; background: #eef5ff; border: 1px solid #b9d0f5; border-radius: 6px;",
-        if (identical(featurecounts_raw_label_mode(), "gene_name") && file.exists(aggregated_path)) {
-          "Showing gene-name counts."
-        } else if (file.exists(aggregated_path)) {
-          "Showing gene-name counts."
-        } else if (file.exists(converted_path)) {
-          "Showing gene-name counts."
-        } else {
-          "Gene-name counts could not be saved from the current raw count matrix."
-        }
-      )
-    } else {
-      NULL
-    }
+    NULL
   })
 
   observe({
     req(identical(input$main_tabs, "Counts"))
     req(identical(input$counts_subtab, "Raw Counts"))
-    if (!count_matrix_available) {
+    if (!NROW(raw_count_matrix())) {
       updateSelectizeInput(session, "gene_query", choices = character(0), selected = character(0), server = TRUE)
       return()
     }
@@ -3666,13 +3642,13 @@ server <- function(input, output, session) {
       session,
       "gene_query",
       choices = df$Geneid,
-      selected = character(0),
+      selected = keep_choice("gene_query", df$Geneid, character(0)),
       server = TRUE
     )
   })
 
   raw_counts_table_df <- reactive({
-    req(count_matrix_available)
+    req(NROW(raw_count_matrix()) > 0L)
     display_df <- featurecounts_display_df()
     q <- input$gene_query
     if (is.null(q) || !nzchar(trimws(q))) {
@@ -3700,9 +3676,11 @@ server <- function(input, output, session) {
   }
 
   library_totals <- reactive({
-    req(count_matrix_available)
-    cols <- intersect(samples, names(count_matrix_df))
-    values <- count_matrix_df[cols]
+    req(NROW(raw_count_matrix()) > 0L)
+    counts <- raw_count_matrix()
+    cols <- setdiff(names(counts), "Geneid")
+    cols <- union(intersect(samples, cols), cols)
+    values <- counts[cols]
     data.frame(Sample = cols,
                `Total counts` = vapply(values, sum, numeric(1)),
                `Detected features` = vapply(values, function(x) sum(x > 0), numeric(1)),
@@ -3729,9 +3707,7 @@ server <- function(input, output, session) {
     content = function(file) write_csv_download(safe_download_df(raw_counts_table_df()), file)
   )
 
-  if (rsem_available) {
-    rsem_matrix_cache <- reactiveValues()
-    rsem_display_cache <- reactiveValues()
+  if (optional_quantifiers_enabled) {
     rsem_label_status <- reactiveVal(NULL)
     rsem_conversion_status <- reactiveVal(NULL)
     rsem_loaded <- reactiveVal(FALSE)
@@ -3749,38 +3725,36 @@ server <- function(input, output, session) {
     }, ignoreInit = TRUE)
 
     output$rsem_convert_ui <- renderUI({
+      result_stamp("rsem")
       req(input$rsem_type, input$rsem_metric)
       base_path <- rsem_saved_matrix_path(input$rsem_type, input$rsem_metric, "gene_id")
       converted_path <- gene_name_matrix_path(base_path)
-      if (!file.exists(base_path)) {
+      if (!file.exists(base_path) && !file.exists(converted_path)) {
         return(tags$span(class = "tiny-note", "Saved RSEM matrix not found yet. Run the RSEM step first."))
       }
       if (identical(value_or(input$rsem_label_mode, "gene_id"), "gene_name")) {
-        if (!file.exists(converted_path)) save_gene_name_matrix(base_path, "rsem")
-        return(tags$span(class = "tiny-note", if (file.exists(converted_path)) "Using saved RSEM gene-name matrix." else "RSEM gene-name matrix could not be saved."))
+        if (file.exists(converted_path) && (!file.exists(base_path) || file.mtime(converted_path) >= file.mtime(base_path))) {
+          return(tags$span(class = "tiny-note", "Using saved RSEM gene-name matrix."))
+        }
       }
       NULL
     })
 
     get_rsem_matrix <- reactive({
+      result_stamp("rsem")
       req(input$rsem_type, input$rsem_metric)
       label_mode <- value_or(input$rsem_label_mode, "gene_id")
       if (identical(label_mode, "gene_name")) {
         base_path <- rsem_saved_matrix_path(input$rsem_type, input$rsem_metric, "gene_id")
         converted_path <- gene_name_matrix_path(base_path)
-        if (!file.exists(converted_path)) {
+        if (file.exists(base_path) && (!file.exists(converted_path) || file.mtime(converted_path) < file.mtime(base_path))) {
           res <- save_gene_name_matrix(base_path, "rsem")
           rsem_conversion_status(res$message)
+          if (!isTRUE(res$ok)) return(read_saved_count_matrix(base_path))
         }
       }
       matrix_path <- rsem_saved_matrix_path(input$rsem_type, input$rsem_metric, label_mode)
-      cache_key <- matrix_path
-      cached <- rsem_matrix_cache[[cache_key]]
-      if (is.null(cached)) {
-        cached <- read_saved_count_matrix(matrix_path)
-        rsem_matrix_cache[[cache_key]] <- cached
-      }
-      cached
+      read_saved_count_matrix(matrix_path)
     })
 
     rsem_display_df <- reactive({
@@ -3789,19 +3763,12 @@ server <- function(input, output, session) {
       req(!is.null(raw_df))
       label_mode <- value_or(input$rsem_label_mode, "gene_id")
       matrix_path <- rsem_saved_matrix_path(input$rsem_type, input$rsem_metric, label_mode)
-      cache_key <- paste(matrix_path, label_mode, sep = "::")
-      cached <- rsem_display_cache[[cache_key]]
-      if (!is.null(cached)) {
-        rsem_label_status(attr(cached, "label_status", exact = TRUE))
-        return(cached)
-      }
-
       df <- raw_df
       status_message <- rsem_conversion_status()
       if (is.null(status_message) || !nzchar(status_message)) {
         status_message <- sprintf("Using saved RSEM matrix: %s", matrix_path)
       }
-      if (!grepl("_gene_name\\.txt$", basename(matrix_path)) && "gene_id" %in% colnames(df)) {
+      if (!"gene_name" %in% colnames(df) && "gene_id" %in% colnames(df)) {
         original_gene_id <- as.character(df$gene_id)
         if (identical(label_mode, "gene_name")) {
           if (looks_like_gene_id(original_gene_id)) {
@@ -3834,20 +3801,19 @@ server <- function(input, output, session) {
         df <- df[, c(intersect(c("transcript_id", "gene_id"), colnames(df)), setdiff(colnames(df), c("transcript_id", "gene_id", "gene_name"))), drop = FALSE]
       }
 
-      attr(df, "label_status") <- status_message
-      rsem_display_cache[[cache_key]] <- df
       rsem_label_status(status_message)
       df
     })
 
     output$rsem_status_ui <- renderUI({
+      if (!NROW(result_stamp("rsem"))) return(status_box("RSEM results have not been generated yet.", "warning"))
       if (!isTRUE(rsem_loaded())) {
         return(status_box("Choose RSEM settings, then click 'Load RSEM matrix' to render the table.", "info"))
       }
-      df <- rsem_display_df()
-      if (is.null(df)) {
+      if (is.null(get_rsem_matrix())) {
         return(status_box("Saved RSEM matrix has not been generated yet. Run the RSEM step to build it in the counts folder.", "warning"))
       }
+      rsem_display_df()
       msg <- rsem_label_status()
       if (is.null(msg) || !nzchar(msg)) return(NULL)
       tags$div(
@@ -3929,25 +3895,26 @@ server <- function(input, output, session) {
     )
   }
 
-  if (deseq2_available) {
+  {
     get_deseq_values <- reactive({
       if (is.null(input$deseq_compare_col) || identical(input$deseq_compare_col, "NA") || !nzchar(input$deseq_compare_col)) {
         return(character(0))
       }
-      completed_treatments(completed_deseq_catalog, input$deseq_compare_col)
+      completed_treatments(completed_deseq_catalog(), input$deseq_compare_col)
     })
 
     output$deseq_treatment_ui <- renderUI({
       vals <- get_deseq_values()
-      selectInput("deseq_treatment", "Treatment", choices = vals, selected = if (length(vals) > 1) vals[2] else vals, selectize = FALSE)
+      selectInput("deseq_treatment", "Treatment", choices = vals, selected = keep_choice("deseq_treatment", vals, if (length(vals) > 1) vals[2] else vals), selectize = FALSE)
     })
 
     output$deseq_control_ui <- renderUI({
-      vals <- completed_controls(completed_deseq_catalog, input$deseq_compare_col, input$deseq_treatment)
-      selectInput("deseq_control", "Control", choices = vals, selected = first_or_null(vals), selectize = FALSE)
+      vals <- completed_controls(completed_deseq_catalog(), input$deseq_compare_col, input$deseq_treatment)
+      selectInput("deseq_control", "Control", choices = vals, selected = keep_choice("deseq_control", vals), selectize = FALSE)
     })
 
     output$deseq_label_mode_ui <- renderUI({
+      result_stamp("deseq")
       req(input$deseq_treatment, input$deseq_control)
       choices <- normalized_counts_label_choices(input$deseq_treatment, input$deseq_control)
       default_mode <- normalized_counts_raw_label_mode(input$deseq_treatment, input$deseq_control)
@@ -3958,6 +3925,7 @@ server <- function(input, output, session) {
     })
 
     deseq_effective_label_mode <- reactive({
+      result_stamp("deseq")
       req(input$deseq_treatment, input$deseq_control)
       selected <- value_or(input$deseq_label_mode, normalized_counts_raw_label_mode(input$deseq_treatment, input$deseq_control))
       if (identical(selected, "gene_id") && identical(normalized_counts_raw_label_mode(input$deseq_treatment, input$deseq_control), "gene_name")) {
@@ -3970,18 +3938,8 @@ server <- function(input, output, session) {
       req(input$deseq_compare_col)
       if (identical(input$deseq_compare_col, "NA")) return(NULL)
       req(input$deseq_treatment, input$deseq_control)
-      raw_mode <- normalized_counts_raw_label_mode(input$deseq_treatment, input$deseq_control)
       mode <- deseq_effective_label_mode()
-      path <- normalized_counts_path(input$deseq_treatment, input$deseq_control, "gene_id")
-      if (identical(mode, "gene_name") && !identical(raw_mode, "gene_name")) {
-        gene_name_run_path <- normalized_counts_path(input$deseq_treatment, input$deseq_control, "gene_name")
-        if (file.exists(gene_name_run_path)) {
-          path <- gene_name_run_path
-        } else {
-          saved <- save_normalized_counts_gene_names(input$deseq_treatment, input$deseq_control)
-          if (isTRUE(saved$ok) && file.exists(saved$path)) path <- saved$path
-        }
-      }
+      path <- selected_deseq_file(input$deseq_treatment, input$deseq_control, mode, "normalized_counts")
       df <- read_normalized_counts(path)
       if (is.null(df)) return(NULL)
       if ("gene_name" %in% colnames(df) && !"gene_label" %in% colnames(df)) colnames(df)[colnames(df) == "gene_name"] <- "gene_label"
@@ -4005,7 +3963,7 @@ server <- function(input, output, session) {
     })
 
     output$deseq_status_ui <- renderUI({
-      if (!deseq2_available) {
+      if (!NROW(completed_deseq_catalog())) {
         return(status_box("DESeq2 normalized counts have not been generated yet.", "warning"))
       }
       if (!nrow(design_df) || !length(comparison_columns)) {
@@ -4019,15 +3977,8 @@ server <- function(input, output, session) {
         ))
       }
       req(input$deseq_treatment, input$deseq_control)
-      raw_mode <- normalized_counts_raw_label_mode(input$deseq_treatment, input$deseq_control)
       mode <- deseq_effective_label_mode()
-      path <- normalized_counts_path(input$deseq_treatment, input$deseq_control, "gene_id")
-      if (identical(mode, "gene_name") && !identical(raw_mode, "gene_name")) {
-        gene_name_run_path <- normalized_counts_path(input$deseq_treatment, input$deseq_control, "gene_name")
-        saved_path <- normalized_counts_gene_name_path(input$deseq_treatment, input$deseq_control)
-        if (!file.exists(gene_name_run_path) && !file.exists(saved_path)) save_normalized_counts_gene_names(input$deseq_treatment, input$deseq_control)
-        if (file.exists(gene_name_run_path)) path <- gene_name_run_path else if (file.exists(saved_path)) path <- saved_path
-      }
+      path <- selected_deseq_file(input$deseq_treatment, input$deseq_control, mode, "normalized_counts")
       if (!file.exists(path)) {
         return(tags$div(
           style = "margin-bottom: 12px; padding: 10px 12px; background: #fdeeee; border: 1px solid #efb0b0; border-radius: 6px;",
@@ -4054,7 +4005,7 @@ server <- function(input, output, session) {
         updateSelectizeInput(session, "deseq_gene_query", choices = character(0), selected = character(0), server = TRUE)
         updateSelectInput(session, "deseq_sort_col", choices = c("gene_label"), selected = "gene_label")
       } else {
-        updateSelectizeInput(session, "deseq_gene_query", choices = df$gene_label, selected = character(0), server = TRUE)
+        updateSelectizeInput(session, "deseq_gene_query", choices = df$gene_label, selected = intersect(isolate(input$deseq_gene_query), df$gene_label), server = TRUE)
         updateSelectInput(
           session,
           "deseq_sort_col",
@@ -4099,20 +4050,21 @@ server <- function(input, output, session) {
       if (is.null(input$deg_compare_col) || identical(input$deg_compare_col, "NA") || !nzchar(input$deg_compare_col)) {
         return(character(0))
       }
-      completed_treatments(completed_deseq_catalog, input$deg_compare_col)
+      completed_treatments(completed_deseq_catalog(), input$deg_compare_col)
     })
 
     output$deg_treatment_ui <- renderUI({
       vals <- get_deg_values()
-      selectInput("deg_treatment", "Treatment", choices = vals, selected = if (length(vals) > 1) vals[2] else vals, selectize = FALSE)
+      selectInput("deg_treatment", "Treatment", choices = vals, selected = keep_choice("deg_treatment", vals, if (length(vals) > 1) vals[2] else vals), selectize = FALSE)
     })
 
     output$deg_control_ui <- renderUI({
-      vals <- completed_controls(completed_deseq_catalog, input$deg_compare_col, input$deg_treatment)
-      selectInput("deg_control", "Control", choices = vals, selected = first_or_null(vals), selectize = FALSE)
+      vals <- completed_controls(completed_deseq_catalog(), input$deg_compare_col, input$deg_treatment)
+      selectInput("deg_control", "Control", choices = vals, selected = keep_choice("deg_control", vals), selectize = FALSE)
     })
 
     output$deg_label_mode_ui <- renderUI({
+      result_stamp("deseq")
       req(input$deg_treatment, input$deg_control)
       choices <- deg_table_label_choices(value_or(input$deg_treatment, ""), value_or(input$deg_control, ""))
       if (!length(choices)) choices <- c("Gene ID" = "gene_id")
@@ -4124,6 +4076,7 @@ server <- function(input, output, session) {
     })
 
     deg_effective_label_mode <- reactive({
+      result_stamp("deseq")
       req(input$deg_treatment, input$deg_control)
       selected <- value_or(input$deg_label_mode, deg_table_raw_label_mode(input$deg_treatment, input$deg_control))
       if (identical(selected, "gene_id") && identical(deg_table_raw_label_mode(input$deg_treatment, input$deg_control), "gene_name")) {
@@ -4136,20 +4089,21 @@ server <- function(input, output, session) {
       if (is.null(input$plot_compare_col) || identical(input$plot_compare_col, "NA") || !nzchar(input$plot_compare_col)) {
         return(character(0))
       }
-      completed_treatments(completed_deseq_catalog, input$plot_compare_col)
+      completed_treatments(completed_deseq_catalog(), input$plot_compare_col)
     })
 
     output$plot_treatment_ui <- renderUI({
       vals <- get_plot_values()
-      selectInput("plot_treatment", "Treatment", choices = vals, selected = if (length(vals) > 1) vals[2] else vals, selectize = FALSE)
+      selectInput("plot_treatment", "Treatment", choices = vals, selected = keep_choice("plot_treatment", vals, if (length(vals) > 1) vals[2] else vals), selectize = FALSE)
     })
 
     output$plot_control_ui <- renderUI({
-      vals <- completed_controls(completed_deseq_catalog, input$plot_compare_col, input$plot_treatment)
-      selectInput("plot_control", "Control", choices = vals, selected = first_or_null(vals), selectize = FALSE)
+      vals <- completed_controls(completed_deseq_catalog(), input$plot_compare_col, input$plot_treatment)
+      selectInput("plot_control", "Control", choices = vals, selected = keep_choice("plot_control", vals), selectize = FALSE)
     })
 
     output$plot_deseq_label_mode_ui <- renderUI({
+      result_stamp("deseq")
       treatment_value <- value_or(input$plot_treatment, "")
       control_value <- value_or(input$plot_control, "")
       choices <- deg_table_label_choices(treatment_value, control_value)
@@ -4169,6 +4123,7 @@ server <- function(input, output, session) {
     })
 
     plot_effective_label_mode <- reactive({
+      result_stamp("deseq")
       req(input$plot_treatment, input$plot_control)
       selected <- value_or(input$plot_deseq_label_mode, deg_table_raw_label_mode(input$plot_treatment, input$plot_control))
       if (identical(selected, "gene_id") && identical(deg_table_raw_label_mode(input$plot_treatment, input$plot_control), "gene_name")) {
@@ -4181,13 +4136,7 @@ server <- function(input, output, session) {
       req(input$deg_compare_col)
       if (identical(input$deg_compare_col, "NA")) return(NULL)
       req(input$deg_treatment, input$deg_control)
-      raw_mode <- deg_table_raw_label_mode(input$deg_treatment, input$deg_control)
-      label_mode <- deg_effective_label_mode()
-      path <- deg_table_path(input$deg_treatment, input$deg_control, "gene_id")
-      if (identical(label_mode, "gene_name") && !identical(raw_mode, "gene_name")) {
-        saved <- save_deg_gene_names(input$deg_treatment, input$deg_control)
-        if (isTRUE(saved$ok) && file.exists(saved$path)) path <- saved$path
-      }
+      path <- selected_deseq_file(input$deg_treatment, input$deg_control, deg_effective_label_mode(), "deg_table")
       read_deg_table(path)
     })
 
@@ -4205,13 +4154,7 @@ server <- function(input, output, session) {
       req(input$plot_compare_col)
       if (identical(input$plot_compare_col, "NA")) return(NULL)
       req(input$plot_treatment, input$plot_control)
-      raw_mode <- deg_table_raw_label_mode(input$plot_treatment, input$plot_control)
-      label_mode <- plot_effective_label_mode()
-      path <- deg_table_path(input$plot_treatment, input$plot_control, "gene_id")
-      if (identical(label_mode, "gene_name") && !identical(raw_mode, "gene_name")) {
-        saved <- save_deg_gene_names(input$plot_treatment, input$plot_control)
-        if (isTRUE(saved$ok) && file.exists(saved$path)) path <- saved$path
-      }
+      path <- selected_deseq_file(input$plot_treatment, input$plot_control, plot_effective_label_mode(), "deg_table")
       read_deg_table(path)
     })
 
@@ -4222,7 +4165,7 @@ server <- function(input, output, session) {
     })
 
     output$deg_status_ui <- renderUI({
-      if (!deseq2_available) {
+      if (!NROW(completed_deseq_catalog())) {
         return(status_box("Differential expression results have not been generated yet.", "warning"))
       }
       if (!nrow(design_df) || !length(comparison_columns)) {
@@ -4236,13 +4179,7 @@ server <- function(input, output, session) {
         ))
       }
       req(input$deg_treatment, input$deg_control)
-      raw_mode <- deg_table_raw_label_mode(input$deg_treatment, input$deg_control)
-      label_mode <- deg_effective_label_mode()
-      path <- deg_table_path(input$deg_treatment, input$deg_control, "gene_id")
-      if (identical(label_mode, "gene_name") && !identical(raw_mode, "gene_name")) {
-        saved <- save_deg_gene_names(input$deg_treatment, input$deg_control)
-        if (isTRUE(saved$ok) && file.exists(saved$path)) path <- saved$path
-      }
+      path <- selected_deseq_file(input$deg_treatment, input$deg_control, deg_effective_label_mode(), "deg_table")
       if (!file.exists(path)) {
         return(tags$div(
           style = "margin-bottom: 12px; padding: 10px 12px; background: #fdeeee; border: 1px solid #efb0b0; border-radius: 6px;",
@@ -4262,7 +4199,7 @@ server <- function(input, output, session) {
     })
 
     output$plot_status_ui <- renderUI({
-      if (!deseq2_available) {
+      if (!NROW(completed_deseq_catalog())) {
         return(status_box("Differential expression outputs have not been generated yet.", "warning"))
       }
       if (identical(value_or(input$plot_subtab, "PCA"), "PCA")) {
@@ -4277,13 +4214,7 @@ server <- function(input, output, session) {
         return(status_box("Select a comparison column to view plots for a tested comparison.", "warning"))
       }
       req(input$plot_treatment, input$plot_control)
-      raw_mode <- deg_table_raw_label_mode(input$plot_treatment, input$plot_control)
-      label_mode <- plot_effective_label_mode()
-      path <- deg_table_path(input$plot_treatment, input$plot_control, "gene_id")
-      if (identical(label_mode, "gene_name") && !identical(raw_mode, "gene_name")) {
-        saved <- save_deg_gene_names(input$plot_treatment, input$plot_control)
-        if (isTRUE(saved$ok) && file.exists(saved$path)) path <- saved$path
-      }
+      path <- selected_deseq_file(input$plot_treatment, input$plot_control, plot_effective_label_mode(), "deg_table")
       if (!file.exists(path)) {
         return(status_box(sprintf("This comparison has not been tested: %s vs %s.", input$plot_treatment, input$plot_control), "error"))
       }
@@ -4295,7 +4226,7 @@ server <- function(input, output, session) {
       req(input$deg_compare_col)
       if (identical(input$deg_compare_col, "NA")) return(NULL)
       req(input$deg_treatment, input$deg_control)
-      path <- normalized_counts_path(input$deg_treatment, input$deg_control)
+      path <- selected_deseq_file(input$deg_treatment, input$deg_control, deg_effective_label_mode(), "normalized_counts")
       df <- read_normalized_counts(path)
       if (is.null(df)) return(NULL)
       keep_samples <- design_df$sample[design_df[[input$deg_compare_col]] %in% c(input$deg_treatment, input$deg_control)]
@@ -4304,16 +4235,11 @@ server <- function(input, output, session) {
     })
 
     plot_norm_counts_df <- reactive({
+      result_stamp("deseq")
       req(input$plot_compare_col)
       if (identical(input$plot_compare_col, "NA")) return(NULL)
       req(input$plot_treatment, input$plot_control)
-      raw_mode <- normalized_counts_raw_label_mode(input$plot_treatment, input$plot_control)
-      label_mode <- plot_effective_label_mode()
-      path <- normalized_counts_path(input$plot_treatment, input$plot_control, "gene_id")
-      if (identical(label_mode, "gene_name") && !identical(raw_mode, "gene_name")) {
-        saved <- save_normalized_counts_gene_names(input$plot_treatment, input$plot_control)
-        if (isTRUE(saved$ok) && file.exists(saved$path)) path <- saved$path
-      }
+      path <- selected_deseq_file(input$plot_treatment, input$plot_control, plot_effective_label_mode(), "normalized_counts")
       df <- read_normalized_counts(path)
       if (is.null(df)) return(NULL)
       keep_samples <- design_df$sample[design_df[[input$plot_compare_col]] %in% c(input$plot_treatment, input$plot_control)]
@@ -4322,7 +4248,8 @@ server <- function(input, output, session) {
     })
 
     heatmap_rsem_df <- reactive({
-      req(rsem_available)
+      req(optional_quantifiers_enabled)
+      result_stamp("rsem")
       req(input$plot_compare_col)
       if (identical(input$plot_compare_col, "NA")) return(NULL)
       req(input$plot_treatment, input$plot_control)
@@ -4351,29 +4278,38 @@ server <- function(input, output, session) {
       selectizeInput("pca_include_values", "Include values", choices = vals, selected = vals, multiple = TRUE, options = list(dropdownParent = "body"))
     })
 
-    pca_files <- unlist(lapply(c("gene_id", "gene_name"), function(mode) {
-      root <- deseq2_result_dir(mode)
-      files <- list.files(root, pattern = "^normalized_counts_.*\\.txt$", full.names = TRUE)
-      labels <- sub("^normalized_counts_", "", tools::file_path_sans_ext(basename(files)))
-      if (!length(files)) return(character())
-      label_mode <- if (identical(mode, "gene_id")) "Gene ID" else "Gene name"
-      stats::setNames(files, paste(gsub("_", " ", labels, fixed = TRUE), label_mode, sep = " · "))
-    }), use.names = TRUE)
+    pca_files <- reactive({
+      result_stamp("deseq")
+      unlist(lapply(c("gene_id", "gene_name"), function(mode) {
+        root <- deseq2_result_dir(mode)
+        files <- list.files(root, pattern = "^normalized_counts_.*\\.txt$", full.names = TRUE)
+        labels <- sub("^normalized_counts_", "", tools::file_path_sans_ext(basename(files)))
+        if (!length(files)) return(character())
+        label_mode <- if (identical(mode, "gene_id")) "Gene ID" else "Gene name"
+        stats::setNames(files, paste(gsub("_", " ", labels, fixed = TRUE), label_mode, sep = " · "))
+      }), use.names = TRUE)
+    })
     all_vst_paths <- file.path(deseq2_output_dirs, "pca_vst_all_samples.rds")
-    pca_raw_available <- count_matrix_available && requireNamespace("DESeq2", quietly = TRUE)
-    pca_choices <- c(if (any(file.exists(all_vst_paths)) || pca_raw_available) c("All samples" = "__all__"), pca_files)
+    pca_raw_available <- reactive(NROW(raw_count_matrix()) > 0L && requireNamespace("DESeq2", quietly = TRUE))
+    pca_choices <- reactive({
+      files <- pca_files()
+      c(if (any(file.exists(all_vst_paths)) || pca_raw_available()) c("All samples" = "__all__"), files)
+    })
     output$pca_source_ui <- renderUI({
-      if (length(pca_choices) < 2L) return(NULL)
-      selectInput("pca_source", "Samples", choices = pca_choices, selectize = FALSE)
+      choices <- pca_choices()
+      if (length(choices) < 2L) return(NULL)
+      selectInput("pca_source", "Samples", choices = choices, selected = keep_choice("pca_source", choices), selectize = FALSE)
     })
     pca_raw_vst <- reactive({
-      if (!pca_raw_available) return(NULL)
-      tryCatch(vst_from_raw_counts(count_matrix_df, samples), error = function(e) NULL)
+      if (!pca_raw_available()) return(NULL)
+      tryCatch(vst_from_raw_counts(raw_count_matrix(), samples), error = function(e) NULL)
     })
     pca_state <- reactive({
-      validate(need(length(pca_choices) > 0L, "PCA requires the counts from a completed DESeq2 run."))
-      path <- value_or(input$pca_source, unname(pca_choices[[1]]))
-      req(path %in% pca_choices)
+      result_stamp("deseq")
+      choices <- pca_choices()
+      validate(need(NROW(completed_deseq_catalog()) && length(choices) > 0L, "PCA requires the counts from a completed DESeq2 run."))
+      path <- input$pca_source
+      if (!length(path) || !path %in% choices) path <- choices[[1L]]
       all_samples <- identical(path, "__all__")
       vst_paths <- if (all_samples) all_vst_paths else {
         file.path(dirname(path), paste0(sub("^normalized_counts_", "pca_vst_", tools::file_path_sans_ext(basename(path))), ".rds"))
@@ -4406,7 +4342,7 @@ server <- function(input, output, session) {
     }
     output$pca_plot <- renderPlot(draw_current_pca(), res = 96)
     register_plot_export("pca", draw_current_pca, function() {
-      path <- value_or(input$pca_source, pca_choices[[1]])
+      path <- keep_choice("pca_source", pca_choices())
       if (identical(path, "__all__")) "PCA_all_samples" else sub("^normalized_counts", "PCA", tools::file_path_sans_ext(basename(path)))
     }, function() c(8, 6))
 
@@ -4416,7 +4352,7 @@ server <- function(input, output, session) {
       if (is.null(df)) {
         updateSelectizeInput(session, "deg_gene_query", choices = character(0), selected = character(0), server = TRUE)
       } else {
-        updateSelectizeInput(session, "deg_gene_query", choices = df$gene_label, selected = character(0), server = TRUE)
+        updateSelectizeInput(session, "deg_gene_query", choices = df$gene_label, selected = intersect(isolate(input$deg_gene_query), df$gene_label), server = TRUE)
       }
     })
 
@@ -4595,18 +4531,18 @@ server <- function(input, output, session) {
     }
 
     output$deg_all_pca_ui <- renderUI({
-      if (!deseq2_available) return(tags$p("PCA has not been generated yet."))
+      if (!NROW(completed_deseq_catalog())) return(tags$p("PCA has not been generated yet."))
       req(input$deg_compare_col)
       if (identical(input$deg_compare_col, "NA")) return(NULL)
       pca_path <- pca_all_plot_path(input$deg_compare_col)
       if (!file.exists(pca_path)) {
         return(tags$p("All-sample PCA has not been generated yet. Re-run DESeq2 once to create it."))
       }
-      tags$img(src = file.path("deseq2_results", basename(pca_path)), style = "max-width: 100%; border: 1px solid #ddd;")
+      tags$img(src = result_file_url(deseq2_dir, basename(pca_path)), style = "max-width: 100%; border: 1px solid #ddd;")
     })
 
     output$deg_pca_ui <- renderUI({
-      if (!deseq2_available) return(tags$p("PCA has not been generated yet."))
+      if (!NROW(completed_deseq_catalog())) return(tags$p("PCA has not been generated yet."))
       req(input$deg_compare_col)
       if (identical(input$deg_compare_col, "NA")) return(NULL)
       req(input$deg_treatment, input$deg_control)
@@ -4614,7 +4550,7 @@ server <- function(input, output, session) {
       if (!file.exists(pca_path)) {
         return(tags$p("PCA has not been generated for this comparison."))
       }
-      tags$img(src = file.path("deseq2_results", basename(pca_path)), style = "max-width: 100%; border: 1px solid #ddd;")
+      tags$img(src = result_file_url(deseq2_dir, basename(pca_path)), style = "max-width: 100%; border: 1px solid #ddd;")
     })
 
     heatmap_plot_state <- reactive({
@@ -4680,65 +4616,6 @@ server <- function(input, output, session) {
       paste("heatmap", input$plot_compare_col, input$plot_treatment, "vs", input$plot_control,
             plot_effective_label_mode(), sep = "_")
     }, function() heatmap_export_size)
-  } else {
-    empty_compare_input <- function(id, label) {
-      renderUI(selectInput(id, label, choices = character(0), selected = character(0), selectize = FALSE))
-    }
-    output$deseq_treatment_ui <- empty_compare_input("deseq_treatment", "Treatment")
-    output$deseq_control_ui <- empty_compare_input("deseq_control", "Control")
-    output$deseq_status_ui <- renderUI({
-      status_box("DESeq2 normalized counts have not been generated yet.", "warning")
-    })
-    output$deseq_counts_table <- if (DT_AVAILABLE) DT::renderDT(NULL) else renderTable({ NULL })
-    output$download_deseq_counts_table <- downloadHandler(
-      filename = function() download_filename("counts_deseq2_normalized_unavailable"),
-      content = function(file) write_csv_download(safe_download_df(NULL), file)
-    )
-
-    output$deg_treatment_ui <- empty_compare_input("deg_treatment", "Treatment")
-    output$deg_control_ui <- empty_compare_input("deg_control", "Control")
-    output$plot_treatment_ui <- empty_compare_input("plot_treatment", "Treatment")
-    output$plot_control_ui <- empty_compare_input("plot_control", "Control")
-    output$deg_status_ui <- renderUI({
-      status_box("Differential expression results have not been generated yet.", "warning")
-    })
-    output$plot_status_ui <- renderUI({
-      status_box("Plots are available after differential expression outputs are generated. PCA requires completed DESeq2 normalized counts.", "warning")
-    })
-    output$deg_table <- if (DT_AVAILABLE) DT::renderDT(NULL) else renderTable({ NULL })
-    output$pca_include_values_ui <- renderUI({
-      col <- value_or(input$pca_color_col, "__none__")
-      if (identical(col, "__none__") || !col %in% colnames(design_df)) return(NULL)
-      vals <- sort(unique(as.character(design_df[[col]])))
-      vals <- vals[!is.na(vals) & nzchar(vals)]
-      selectizeInput("pca_include_values", "Include values", choices = vals, selected = vals, multiple = TRUE, options = list(dropdownParent = "body"))
-    })
-    output$pca_plot <- renderPlot({
-      plot.new()
-      text(0.5, 0.5, "PCA is available after DESeq2 finishes.")
-    })
-    output$deg_all_pca_ui <- renderUI({
-      tags$p("PCA has not been generated yet.")
-    })
-    output$deg_pca_ui <- renderUI({
-      tags$p("PCA has not been generated yet.")
-    })
-    output$deg_volcano_plot <- renderPlot({
-      plot.new()
-      text(0.5, 0.5, "Volcano plot not available until differential expression outputs are generated.")
-    })
-    output$deg_heatmap_plot <- renderPlot({
-      plot.new()
-      text(0.5, 0.5, "Heatmap not available until differential expression outputs are generated.")
-    })
-    observe({
-      updateTextAreaInput(session, "deg_up_genes", value = "")
-      updateTextAreaInput(session, "deg_down_genes", value = "")
-      updateSelectizeInput(session, "deseq_gene_query", choices = character(0), selected = character(0), server = TRUE)
-      updateSelectizeInput(session, "deg_gene_query", choices = character(0), selected = character(0), server = TRUE)
-      updateSelectizeInput(session, "volcano_label_genes", choices = character(0), selected = character(0), server = TRUE)
-      updateSelectizeInput(session, "heatmap_genes", choices = character(0), selected = character(0), server = TRUE)
-    })
   }
 
   {
@@ -4746,20 +4623,21 @@ server <- function(input, output, session) {
       if (is.null(input$gsea_compare_col) || identical(input$gsea_compare_col, "NA") || !nzchar(input$gsea_compare_col)) {
         return(character(0))
       }
-      completed_treatments(completed_gsea_catalog, input$gsea_compare_col)
+      completed_treatments(completed_gsea_catalog(), input$gsea_compare_col)
     })
 
     output$gsea_treatment_ui <- renderUI({
       vals <- get_gsea_values()
-      selectInput("gsea_treatment", "Treatment", choices = vals, selected = if (length(vals) > 1) vals[2] else vals, selectize = FALSE)
+      selectInput("gsea_treatment", "Treatment", choices = vals, selected = keep_choice("gsea_treatment", vals, if (length(vals) > 1) vals[2] else vals), selectize = FALSE)
     })
 
     output$gsea_control_ui <- renderUI({
-      vals <- completed_controls(completed_gsea_catalog, input$gsea_compare_col, input$gsea_treatment)
-      selectInput("gsea_control", "Control", choices = vals, selected = first_or_null(vals), selectize = FALSE)
+      vals <- completed_controls(completed_gsea_catalog(), input$gsea_compare_col, input$gsea_treatment)
+      selectInput("gsea_control", "Control", choices = vals, selected = keep_choice("gsea_control", vals), selectize = FALSE)
     })
 
     gsea_comp_dir <- reactive({
+      result_stamp("gsea")
       req(input$gsea_compare_col)
       if (identical(input$gsea_compare_col, "NA")) return(NULL)
       req(input$gsea_treatment, input$gsea_control)
@@ -4770,7 +4648,7 @@ server <- function(input, output, session) {
       req(identical(input$main_tabs, "GSEA"))
       comp_dir <- gsea_comp_dir()
       collections <- list_gseapy_collections(comp_dir)
-      selectInput("gsea_collection", "Pathway collection", choices = collections, selected = if (length(collections)) collections[1] else character(0), selectize = FALSE)
+      selectInput("gsea_collection", "Pathway collection", choices = collections, selected = keep_choice("gsea_collection", collections), selectize = FALSE)
     })
 
     gsea_report_df <- reactive({
@@ -4783,11 +4661,11 @@ server <- function(input, output, session) {
       req(identical(input$main_tabs, "GSEA"))
       df <- gsea_report_df()
       pathways <- if (is.null(df)) character(0) else df$Term
-      selectizeInput("gsea_pathway", "Pathway", choices = pathways, selected = if (length(pathways)) pathways[1] else character(0), multiple = FALSE, options = list(dropdownParent = "body"))
+      selectizeInput("gsea_pathway", "Pathway", choices = pathways, selected = keep_choice("gsea_pathway", pathways), multiple = FALSE, options = list(dropdownParent = "body"))
     })
 
     output$gsea_status_ui <- renderUI({
-      if (!gseapy_results_available()) {
+      if (!NROW(completed_gsea_catalog())) {
         return(status_box("GSEA results have not been generated yet.", "warning"))
       }
       if (!nrow(design_df) || !length(comparison_columns)) {
@@ -4896,6 +4774,7 @@ server <- function(input, output, session) {
       paste("GSEA", input$gsea_collection, input$gsea_treatment, "vs", input$gsea_control, sep = "_")
     }, function() c(9, 2 + .55 * nrow(chart_pathways())))
     output$gsea_summary_plots_ui <- renderUI({
+      result_stamp("gsea_plots")
       req(input$gsea_treatment, input$gsea_control, input$gsea_collection)
       comp_dir <- gsea_comp_dir()
       report_path <- gseapy_report_path(comp_dir, input$gsea_collection)
@@ -4903,11 +4782,9 @@ server <- function(input, output, session) {
       plot_rel <- function(filename) {
         if (is.null(plot_dir) || !dir.exists(plot_dir)) return(NULL)
         full <- file.path(plot_dir, filename)
-        if (!file.exists(full)) return(NULL)
-        root <- normalizePath(gseapy_dir, winslash = "/", mustWork = FALSE)
-        full_norm <- normalizePath(full, winslash = "/", mustWork = FALSE)
-        rel <- if (startsWith(full_norm, paste0(root, "/"))) substring(full_norm, nchar(root) + 2) else basename(full_norm)
-        file.path("gseapy_results", rel)
+        size <- file.size(full)
+        if (is.na(size) || size <= 0) return(NULL)
+        result_file_url(gseapy_dir, substring(full, nchar(gseapy_dir) + 2L))
       }
       dotplot_rel <- plot_rel(sprintf("DotPlot_Top10.%s.png", input$gsea_collection))
       enrich_rel <- plot_rel(sprintf("EnrichmentPlot_Top10.%s.png", input$gsea_collection))
@@ -4924,7 +4801,8 @@ server <- function(input, output, session) {
     })
 
     output$gsea_pathway_plots_ui <- renderUI({
-      req(input$gsea_treatment, input$gsea_control, input$gsea_pathway)
+      result_stamp("gsea_plots")
+      req(input$gsea_treatment, input$gsea_control, input$gsea_collection, input$gsea_pathway)
       pdf_rel <- pathway_pdf_relpath(input$gsea_treatment, input$gsea_control, input$gsea_collection, input$gsea_pathway, heatmap = FALSE)
       heatmap_rel <- pathway_pdf_relpath(input$gsea_treatment, input$gsea_control, input$gsea_collection, input$gsea_pathway, heatmap = TRUE)
       if (is.null(pdf_rel) && is.null(heatmap_rel)) {
@@ -4932,15 +4810,16 @@ server <- function(input, output, session) {
       }
       plot_block <- function(title, rel) {
         if (is.null(rel)) return(NULL)
-        rendered_rel <- pdf_render_relpath(rel)
-        if (!is.null(rendered_rel)) {
+        original <- result_file_url(gseapy_dir, rel)
+        preview <- pdf_preview_url(rel)
+        if (!is.null(preview)) {
           return(tags$div(
             tags$h5(title),
-            tags$img(src = rendered_rel, style = "width: 100%; max-width: 100%; border: 1px solid #ddd; margin-bottom: 12px;"),
-            tags$p(tags$a(href = rel, download = NA, "Download original PDF"))
+            tags$img(src = preview, alt = title, style = "width: 100%; max-width: 100%; border: 1px solid #ddd; margin-bottom: 12px;"),
+            tags$p(tags$a(href = original, download = NA, "Download original PDF"))
           ))
         }
-        pdf_canvas_block(title, rel)
+        pdf_canvas_block(title, original)
       }
       tags$div(
         plot_block("Enrichment Plot", pdf_rel),
@@ -4949,60 +4828,60 @@ server <- function(input, output, session) {
     })
   }
 
-  if (kallisto_available) {
-    kallisto_matrix_cache <- reactiveVal(NULL)
-    kallisto_matrix_cache_path <- reactiveVal(NULL)
+  if (optional_quantifiers_enabled) {
     kallisto_conversion_status <- reactiveVal(NULL)
     kallisto_table_loaded <- reactiveVal(FALSE)
 
+    observe({
+      paths <- as.character(result_stamp("kallisto")$path)
+      samples <- sort(unique(basename(dirname(paths[basename(paths) == "abundance.tsv"]))))
+      updateSelectInput(session, "kallisto_sample", choices = samples, selected = keep_choice("kallisto_sample", samples))
+    })
     observeEvent(input$kallisto_load_table, {
       kallisto_table_loaded(TRUE)
     }, ignoreInit = TRUE)
 
-    observeEvent(list(input$kallisto_view_mode, input$kallisto_sample, input$kallisto_sample_filter_col, input$kallisto_filter_col, input$kallisto_matrix_metric, input$kallisto_label_mode), {
+    observeEvent(list(input$kallisto_view_mode, if (identical(input$kallisto_view_mode, "sample")) input$kallisto_sample,
+                      input$kallisto_sample_filter_col, input$kallisto_filter_col, input$kallisto_matrix_metric, input$kallisto_label_mode), {
       kallisto_table_loaded(FALSE)
       kallisto_conversion_status(NULL)
     }, ignoreInit = TRUE)
 
-    get_kallisto_matrix <- function() {
+    get_kallisto_matrix <- reactive({
+      result_stamp("kallisto")
       req(input$kallisto_matrix_metric)
       label_mode <- value_or(input$kallisto_label_mode, "target_id")
       if (identical(label_mode, "gene_name")) {
         base_path <- kallisto_saved_matrix_path(input$kallisto_matrix_metric, "target_id")
         converted_path <- gene_name_matrix_path(base_path)
-        if (!file.exists(converted_path)) {
+        if (file.exists(base_path) && (!file.exists(converted_path) || file.mtime(converted_path) < file.mtime(base_path))) {
           res <- save_gene_name_matrix(base_path, "kallisto")
           kallisto_conversion_status(res$message)
+          if (!isTRUE(res$ok)) return(read_saved_count_matrix(base_path))
         }
       }
       matrix_path <- kallisto_saved_matrix_path(input$kallisto_matrix_metric, label_mode)
-      cached <- kallisto_matrix_cache()
-      if (!is.null(cached) && identical(kallisto_matrix_cache_path(), matrix_path)) return(cached)
-      if (file.exists(matrix_path)) {
-        cached <- read_saved_count_matrix(matrix_path)
-        kallisto_matrix_cache(cached)
-        kallisto_matrix_cache_path(matrix_path)
-        return(cached)
-      }
-      NULL
-    }
+      read_saved_count_matrix(matrix_path)
+    })
 
     output$kallisto_convert_ui <- renderUI({
+      result_stamp("kallisto")
       req(input$kallisto_matrix_metric)
       base_path <- kallisto_saved_matrix_path(input$kallisto_matrix_metric, "target_id")
       converted_path <- gene_name_matrix_path(base_path)
-      if (!file.exists(base_path)) {
+      if (!file.exists(base_path) && !file.exists(converted_path)) {
         return(tags$span(class = "tiny-note", "Saved Kallisto matrix not found yet. Run the Kallisto step first."))
       }
       if (identical(value_or(input$kallisto_label_mode, "target_id"), "gene_name")) {
-        if (!file.exists(converted_path)) save_gene_name_matrix(base_path, "kallisto")
-        return(tags$span(class = "tiny-note", if (file.exists(converted_path)) "Using saved Kallisto gene-name matrix." else "Kallisto gene-name matrix could not be saved."))
+        if (file.exists(converted_path) && (!file.exists(base_path) || file.mtime(converted_path) >= file.mtime(base_path))) {
+          return(tags$span(class = "tiny-note", "Using saved Kallisto gene-name matrix."))
+        }
       }
       NULL
     })
 
     output$kallisto_status_ui <- renderUI({
-      if (!kallisto_available) {
+      if (!NROW(result_stamp("kallisto"))) {
         return(status_box("Kallisto transcript abundance has not been generated yet.", "warning"))
       }
       if (!isTRUE(kallisto_table_loaded())) {
@@ -5035,6 +4914,7 @@ server <- function(input, output, session) {
           server = TRUE
         )
       } else {
+        result_stamp("kallisto")
         df <- read_kallisto_abundance(input$kallisto_sample)
         req(!is.null(df))
         vals <- sort(unique(df[[input$kallisto_sample_filter_col]]))
@@ -5076,6 +4956,7 @@ server <- function(input, output, session) {
       req(input$kallisto_view_mode)
       if (identical(input$kallisto_view_mode, "sample")) {
         req(input$kallisto_sample)
+        result_stamp("kallisto")
         df <- read_kallisto_abundance(input$kallisto_sample)
         req(!is.null(df))
         show_df <- df[, c("gene_symbol", "transcript_name", "transcript_id", "gene_id", "biotype", "tpm"), drop = FALSE]

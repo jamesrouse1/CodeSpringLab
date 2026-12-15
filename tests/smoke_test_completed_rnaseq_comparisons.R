@@ -57,6 +57,43 @@ Sys.setenv(RNASEQ_SHINY_CONFIG = config_path)
 app_env <- new.env(parent = globalenv())
 sys.source(file.path(repo_root, "scripts_DoNotTouch", "Shiny", "app_server.R"), envir = app_env)
 
+# The aggregate can predate later samples, and some imported projects have
+# only the aggregate. Reading either layout must leave the project untouched.
+star_test <- file.path(root, "aggregate_and_logs")
+dir.create(star_test)
+aggregate_path <- file.path(star_test, "summary_matrix.txt")
+star_logs <- file.path(star_test, "star")
+aggregate_lines <- c("metric\tS1\tS2", "Number of input reads\t7\t11")
+writeLines(aggregate_lines, aggregate_path)
+stopifnot(identical(app_env$read_star_qc(star_logs, aggregate_path)$S2, "11"))
+for (id in c("S1", "S3")) {
+  dir.create(file.path(star_logs, id), recursive = TRUE)
+  writeLines("Number of input reads |\t23", file.path(star_logs, id, "Log.final.out"))
+}
+qc <- app_env$read_star_qc(star_logs, aggregate_path)
+stopifnot(identical(qc$S1, "23"), identical(qc$S2, "11"), identical(qc$S3, "23"),
+          identical(readLines(aggregate_path), aggregate_lines))
+absent <- file.path(star_test, "missing_summary.txt")
+stopifnot(identical(app_env$read_star_qc(star_logs, absent)$S3, "23"), !file.exists(absent))
+
+count_test <- file.path(root, "mixed_counts")
+feature_dir <- file.path(count_test, "featurecounts")
+dir.create(file.path(feature_dir, "S2"), recursive = TRUE)
+counts_path <- file.path(count_test, "count_matrix.txt")
+qc_path <- file.path(count_test, "featurecounts_summary.txt")
+writeLines(c("Geneid\tS1", "geneA\t5", "geneB\t0"), counts_path)
+writeLines(c("Status\tS1", "Assigned\t5", "Unassigned\t1"), qc_path)
+sample_counts <- file.path(feature_dir, "S2", "S2_counts.txt")
+writeLines(c("Geneid\tbam", "geneB\t0", "geneA\t10"), sample_counts)
+counts <- app_env$read_featurecounts_table(feature_dir, counts_path)
+qc <- app_env$read_featurecounts_qc(feature_dir, qc_path, counts)
+stopifnot(all(counts$S1 == c(5, 0)), all(counts$S2 == c(10, 0)),
+          NROW(app_env$nonzero_count_rows(counts)) == 1L, qc$S2[qc$Status == "Assigned"] == 10)
+writeLines(c("Status\tbam", "Assigned\t10", "Unassigned\t3"), paste0(sample_counts, ".summary"))
+qc <- app_env$read_featurecounts_qc(feature_dir, qc_path, counts)
+stopifnot(all(qc$S1 == c(5, 1)), all(qc$S2 == c(10, 3)),
+          identical(readLines(counts_path), c("Geneid\tS1", "geneA\t5", "geneB\t0")))
+
 stopifnot(
   NROW(app_env$completed_deseq_catalog) == 1L,
   identical(app_env$completed_deseq_catalog$compare_col[[1]], "treatment"),
@@ -180,7 +217,7 @@ shiny::testServer(app_env$server, {
   session$setInputs(plot_subtab = "PCA", pca_color_col = "treatment", pca_label_samples = TRUE)
   stopifnot(identical(pca_state()$mat, vst_fixture), identical(pca_state()$scale, "Variance-stabilized counts"),
             nzchar(output$pca_plot$src))
-  session$setInputs(pca_source = unname(pca_files[[1]]))
+  session$setInputs(pca_source = unname(pca_files()[[1]]))
   stopifnot(identical(pca_state()$scale, "log2(normalized counts + 1)"))
   session$setInputs(pca_source = "__all__")
   session$setInputs(export_pca_format = "pdf", export_pca_filename = "fixture_PCA")
