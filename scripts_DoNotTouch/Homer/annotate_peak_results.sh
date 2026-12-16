@@ -172,7 +172,9 @@ done < <(find "$data_dir/diffbind" -type f -name '*.with_stats.bed' -size +0c -p
 
 while IFS= read -r -d '' source; do
   prepared_sibling="${source%.txt}.with_stats.bed"
-  if [[ -s "$prepared_sibling" ]]; then
+  # DiffBind writes the .with_stats.bed whenever it ran; an empty one means no differential peaks
+  # (and its .txt then has no table to read), so only legacy results without one come here.
+  if [[ -e "$prepared_sibling" ]]; then
     continue
   fi
   label="$(basename "$(dirname "$source")")"

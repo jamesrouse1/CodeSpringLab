@@ -32,8 +32,10 @@ module load EBModules
 module load BEDTools/2.30.0-GCC-10.3.0
 command -v bedtools >/dev/null 2>&1 || { echo "ERROR: bedtools was not found after loading BEDTools." >&2; exit 127; }
 
-[[ -s "$source_a" ]] || { echo "ERROR: first peak file is missing or empty: $source_a" >&2; exit 2; }
-[[ -s "$source_b" ]] || { echo "ERROR: second peak file is missing or empty: $source_b" >&2; exit 2; }
+# An empty peak file is a result (the caller found no peaks), not an error: the overlap is then empty
+# and the no-overlap marker below says so.
+[[ -f "$source_a" ]] || { echo "ERROR: first peak file is missing: $source_a" >&2; exit 2; }
+[[ -f "$source_b" ]] || { echo "ERROR: second peak file is missing: $source_b" >&2; exit 2; }
 [[ "$minimum_reciprocal_overlap" =~ ^(0|0\.[0-9]+|1(\.0+)?)$ ]] || { echo "ERROR: minimum reciprocal overlap must be between 0 and 1." >&2; exit 2; }
 
 out_dir="$(dirname "$out_bed")"
